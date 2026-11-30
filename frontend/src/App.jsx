@@ -488,7 +488,7 @@ export default function App() {
       const img = new Image();
       img.src = bg.url;
     });
-  }, []);
+   
 
   const showToast = (title, detail) => {
     setToastMessage({ title, detail });
@@ -727,6 +727,112 @@ const handleAddExpiryProduct = async (e) => {
 };
 
 
+
+// ADD EXPIRY PRODUCT TO DATABASE
+const handleAddExpiryProduct = async (e) => {
+  e.preventDefault();
+
+  if (
+    !newProductForm.name.trim() ||
+    !newProductForm.sku.trim() ||
+    !newProductForm.qty ||
+    !newProductForm.expiryDate
+  ) {
+    setFormError(
+      'Please fill in SKU, Product Name, Quantity, and Expiry Date.'
+    );
+    return;
+  }
+
+  setFormError('');
+
+  const productData = {
+    sku: newProductForm.sku.trim().toUpperCase(),
+    product_name: newProductForm.name.trim(),
+    category: newProductForm.category,
+    batch_number:
+      newProductForm.batch.trim() ||
+      `BCH-${Math.floor(1000 + Math.random() * 9000)}`,
+    quantity: parseInt(newProductForm.qty, 10),
+    expiry_date: newProductForm.expiryDate,
+    store: newProductForm.store
+  };
+
+  try {
+    const response = await fetch(
+      'http://127.0.0.1:8000/api/expiry/',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(productData)
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        result.detail || 'Failed to add product.'
+      );
+    }
+
+    // Reload products from the database
+    const listResponse = await fetch(
+      'http://127.0.0.1:8000/api/expiry/'
+    );
+
+    if (!listResponse.ok) {
+      throw new Error(
+        'Product saved, but refreshing the list failed.'
+      );
+    }
+
+    const data = await listResponse.json();
+
+    const formattedProducts = data.products.map((product) => ({
+      id: product.id,
+      sku: product.sku || '',
+      name: product.product_name,
+      category: product.category || 'Other',
+      batch: product.batch_number,
+      qty: product.quantity,
+      expiryDate: product.expiry_date,
+      store: product.store || 'Downtown Flagship #01'
+    }));
+
+    setExpiryItems(formattedProducts);
+
+    // Reset form
+    setNewProductForm({
+      sku: '',
+      name: '',
+      category: 'Dairy & Chilled',
+      batch: '',
+      qty: '',
+      expiryDate: '2026-12-01',
+      store: 'Downtown Flagship #01'
+    });
+
+    setOcrResultBanner(null);
+
+    showToast(
+      'Batch Registered',
+      `${productData.product_name} added to expiry monitoring.`
+    );
+
+  } catch (error) {
+    console.error('Add product error:', error);
+
+    setFormError(
+      error.message || 'Could not save product.'
+    );
+  }
+};
+
+
+// DELETE EXPIRY PRODUCT FROM DATABASE
 const handleDeleteExpiryProduct = async (id) => {
   try {
     const response = await fetch(
@@ -739,7 +845,9 @@ const handleDeleteExpiryProduct = async (id) => {
     const result = await response.json();
 
     if (!response.ok) {
-      throw new Error(result.detail || 'Failed to delete product.');
+      throw new Error(
+        result.detail || 'Failed to delete product.'
+      );
     }
 
     setExpiryItems((prev) =>
@@ -748,20 +856,24 @@ const handleDeleteExpiryProduct = async (id) => {
 
     showToast(
       'Product Removed',
-      'Inventory batch removed from the database.'
+      'Inventory batch removed from tracking table.'
     );
 
   } catch (error) {
     console.error('Delete product error:', error);
-    showToast('Delete Failed', error.message);
+
+    showToast(
+      'Delete Failed',
+      error.message || 'Could not delete product.'
+    );
   }
 };
 
 
-  const handleDeleteExpiryProduct = (id) => {
-    setExpiryItems((prev) => prev.filter((item) => item.id !== id));
-    showToast('Product Removed', 'Inventory batch removed from tracking table.');
-  };
+  
+
+
+
 
   // --------------------------------------------------------------------------
   // FEATURE 3 STATE: SUPPLIER DELAY PREDICTION
