@@ -530,6 +530,52 @@ export default function App() {
 
   fetchExpiryProducts();
 }, []);
+
+// Load transfer records from FastAPI
+useEffect(() => {
+  const fetchTransfers = async () => {
+    try {
+      setIsLoadingTransfers(true);
+
+      const response = await fetch(
+        'http://127.0.0.1:8000/api/transfers/'
+      );
+
+      if (!response.ok) {
+        throw new Error('Failed to fetch transfers');
+      }
+
+      const data = await response.json();
+
+      const formattedTransfers = data.transfers.map((transfer) => ({
+        id: transfer.id,
+        product: transfer.product_name,
+        sku: transfer.product_id,
+        donor: transfer.donor_store,
+        receiver: transfer.receiver_store,
+        donorSurplus: transfer.donor_surplus,
+        receiverShortage: transfer.receiver_shortage,
+        recommendedQty: transfer.recommended_qty,
+        distanceKm: transfer.distance_km,
+        urgency: transfer.urgency,
+        status: transfer.status
+      }));
+
+      setTransfers(formattedTransfers);
+    } catch (error) {
+      console.error('Transfer loading error:', error);
+      showToast(
+        'Loading Failed',
+        'Could not load transfers from the backend.'
+      );
+    } finally {
+      setIsLoadingTransfers(false);
+    }
+  };
+
+  fetchTransfers();
+}, []);
+
   
 
   // Navigation items in EXACT required order
@@ -617,120 +663,97 @@ export default function App() {
     return { code: 'SAFE', label: `Safe (${diffDays}d left)`, days: diffDays };
   };
 
-  const triggerOcrScan = (preset, fileName = '') => {
-    setIsScanningOcr(true);
-    setOcrResultBanner(null);
-    setUploadedPreviewName(fileName || preset.label);
-    setTimeout(() => {
-      setIsScanningOcr(false);
-      setNewProductForm(preset.extracted);
-      setOcrResultBanner({
-        confidence: preset.confidence,
-        text: `Extracted SKU ${preset.extracted.sku} • Batch ${preset.extracted.batch} • Exp ${preset.extracted.expiryDate}`
-      });
-      showToast('OCR Label Scan Complete', `Auto-filled ${preset.extracted.name} (${preset.confidence} confidence)`);
-    }, 900);
-  };
-
-  const handleFileUploadOcr = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const randomPreset = OCR_SCAN_PRESETS[Math.floor(Math.random() * OCR_SCAN_PRESETS.length)];
-    triggerOcrScan(randomPreset, file.name);
-  };
-
   
-const handleAddExpiryProduct = async (e) => {
-  e.preventDefault();
-
-  if (
-    !newProductForm.name.trim() ||
-    !newProductForm.sku.trim() ||
-    !newProductForm.qty ||
-    !newProductForm.expiryDate
-  ) {
-    setFormError('Please fill in SKU, Product Name, Quantity, and Expiry Date.');
+const triggerOcrScan = async (file, fileName = '') => {
+  if (!file) {
+    showToast('No Image Selected', 'Please upload a product image.');
     return;
   }
 
-  setFormError('');
-
-  const productData = {
-    sku: newProductForm.sku.trim().toUpperCase(),
-    product_name: newProductForm.name.trim(),
-    category: newProductForm.category,
-    batch_number: newProductForm.batch.trim() || `BCH-${Math.floor(1000 + Math.random() * 9000)}`,
-    quantity: parseInt(newProductForm.qty, 10),
-    expiry_date: newProductForm.expiryDate,
-    store: newProductForm.store
-  };
+  setIsScanningOcr(true);
+  setOcrResultBanner(null);
+  setUploadedPreviewName(fileName || file.name);
 
   try {
-    // Save product to the SQLite database through FastAPI
-    const response = await fetch('http://127.0.0.1:8000/api/expiry/', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(productData)
-    });
+    const formData = new FormData();
+    formData.append('image', file);
 
-    const result = await response.json();
+    const response = await fetch(
+      'http://127.0.0.1:8000/api/expiry/scan',
+      {
+        method: 'POST',
+        body: formData
+      }
+    );
 
     if (!response.ok) {
-      throw new Error(result.detail || 'Failed to add product.');
+      const errorData = await response.json();
+      throw new Error(errorData.detail || 'OCR scanning failed.');
     }
 
-    // Fetch the updated product list from the database
-    const listResponse = await fetch('http://127.0.0.1:8000/api/expiry/');
+    const data = await response.json();
 
-    if (!listResponse.ok) {
-      throw new Error('Product saved, but refreshing the list failed.');
+    if (!data.suggested_expiry_date) {
+      throw new Error('No expiry date could be detected. Please enter it manually.');
     }
 
-    const data = await listResponse.json();
-
-    const formattedProducts = data.products.map((product) => ({
-      id: product.id,
-      sku: product.sku || '',
-      name: product.product_name,
-      category: product.category || 'Other',
-      batch: product.batch_number,
-      qty: product.quantity,
-      expiryDate: product.expiry_date,
-      store: product.store || 'Downtown Flagship #01'
+    setNewProductForm((prev) => ({
+      ...prev,
+      expiryDate: data.suggested_expiry_date
     }));
 
-    setExpiryItems(formattedProducts);
-
-    setNewProductForm({
-      sku: '',
-      name: '',
-      category: 'Dairy & Chilled',
-      batch: '',
-      qty: '',
-      expiryDate: '2026-12-01',
-      store: 'Downtown Flagship #01'
+    setOcrResultBanner({
+      confidence: 'Date suggestion',
+      text: `Suggested expiry date: ${data.suggested_expiry_date}. Please verify the date on the package before saving.`
     });
 
-    setOcrResultBanner(null);
-
     showToast(
-      'Batch Registered',
-      `${productData.product_name} saved successfully to the database.`
+      'OCR Scan Complete',
+      `Suggested expiry date: ${data.suggested_expiry_date}`
     );
 
   } catch (error) {
-    console.error('Add product error:', error);
-    setFormError(error.message || 'Could not save product. Please try again.');
+    console.error('OCR scanning error:', error);
+    showToast('OCR Scan Failed', error.message);
+  } finally {
+    setIsScanningOcr(false);
   }
 };
 
 
+  
+const handleFileUploadOcr = (e) => {
+  const file = e.target.files?.[0];
+
+  if (!file) return;
+
+  const allowedTypes = [
+    'image/jpeg',
+    'image/png',
+    'image/webp'
+  ];
+
+  if (!allowedTypes.includes(file.type)) {
+    showToast('Invalid Image', 'Please upload a JPG, PNG, or WebP image.');
+    e.target.value = '';
+    return;
+  }
+
+  if (file.size > 10 * 1024 * 1024) {
+    showToast('File Too Large', 'Please upload an image smaller than 10 MB.');
+    e.target.value = '';
+    return;
+  }
+
+  triggerOcrScan(file, file.name);
+
+  // Allow the same image to be selected again later.
+  e.target.value = '';
+};
 
 // ADD EXPIRY PRODUCT TO DATABASE
 const handleAddExpiryProduct = async (e) => {
-  e.preventDefault();
+  
 
   if (
     !newProductForm.name.trim() ||
@@ -869,12 +892,6 @@ const handleDeleteExpiryProduct = async (id) => {
   }
 };
 
-
-  
-
-
-
-
   // --------------------------------------------------------------------------
   // FEATURE 3 STATE: SUPPLIER DELAY PREDICTION
   // --------------------------------------------------------------------------
@@ -885,6 +902,11 @@ const handleDeleteExpiryProduct = async (id) => {
   const [supDistance, setSupDistance] = useState(310);
   const [supReliability, setSupReliability] = useState(82);
   const [supCapacity, setSupCapacity] = useState(86);
+  const [supPromisedDays, setSupPromisedDays] = useState(3);
+  const [supFestival, setSupFestival] = useState(0);
+  const [supTransportRisk, setSupTransportRisk] = useState(0.25);
+
+
   const [delayResult, setDelayResult] = useState({
     probability: 64,
     riskLevel: 'High',
@@ -905,66 +927,277 @@ const handleDeleteExpiryProduct = async (id) => {
     }
   };
 
-  const handlePredictDelay = () => {
-    const relRisk = (100 - supReliability) * 1.45;
-    const distRisk = Math.min(35, (supDistance / 600) * 35);
-    const capRisk = Math.max(0, (supCapacity - 65) * 0.95);
-    const qtyRisk = Math.min(18, (supQty / 1200) * 18);
+  
+const handlePredictDelay = async () => {
+  try {
+    // Find the selected product
+    const selectedProduct = PRODUCTS.find(
+      (product) => product.id === supProduct
+    );
 
-    const rawProb = Math.min(96, Math.max(6, Math.round(relRisk + distRisk + capRisk + qtyRisk)));
-    const riskLevel = rawProb >= 60 ? 'High' : rawProb >= 32 ? 'Moderate' : 'Low';
-    const estDelayHours = Number(((rawProb / 100) * 8.5).toFixed(1));
+    if (!selectedProduct) {
+      showToast('Error', 'Please select a valid product.');
+      return;
+    }
+
+    // Map website IDs to the model's training ID format
+    const supplierNumber = Number(supId.split('-')[1]);
+    const storeNumber = Number(supStore.split('-')[1]);
+    const productNumber = Number(supProduct.split('-')[1]) - 100;
+
+    const supplierId = `SUP_${String(supplierNumber).padStart(3, '0')}`;
+    const storeId = `STORE_${String(storeNumber).padStart(3, '0')}`;
+    const productId = `PROD_${String(productNumber).padStart(3, '0')}`;
+
+    // Map website categories to training dataset categories
+    const categoryMapping = {
+      'Fresh Produce': 'Fruits',
+      'Dairy & Chilled': 'Dairy',
+      'In-Store Bakery': 'Bakery',
+      'Seafood Counter': 'Frozen Food',
+      'Pantry & Gourmet': 'Packaged Food'
+    };
+
+    const modelCategory =
+      categoryMapping[selectedProduct.category];
+
+    if (!modelCategory) {
+      showToast('Error', 'Product category mapping not found.');
+      return;
+    }
+
+    // Prepare model input
+    const requestData = {
+      supplier_id: supplierId,
+      store_id: storeId,
+      product_id: productId,
+      product_category: modelCategory,
+
+      order_quantity: Number(supQty),
+      distance_km: Number(supDistance),
+      supplier_reliability: Number(supReliability) / 100,
+      capacity_utilization: Number(supCapacity) / 100,
+      promised_delivery_days: Number(supPromisedDays),
+
+      order_day_of_week: new Date().getDay(),
+      order_month: new Date().getMonth() + 1,
+
+      is_festival_period: Number(supFestival),
+      transport_risk: Number(supTransportRisk)
+    };
+
+    // Call FastAPI prediction endpoint
+    const response = await fetch(
+      'http://127.0.0.1:8000/api/supplier-delay/predict',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(requestData)
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        result.detail || 'Supplier delay prediction failed.'
+      );
+    }
+
+    // Use the actual model probability
+    const probability = result.delay_probability;
+
+    const riskLevel =
+      probability >= 60
+        ? 'High'
+        : probability >= 32
+          ? 'Moderate'
+          : 'Low';
 
     setDelayResult({
-      probability: rawProb,
+      probability,
       riskLevel,
-      estDelayHours,
+
+      // The current model predicts delay probability,
+      // not the number of delay hours.
+      estDelayHours: 'Not estimated',
+
+      // These are input conditions, not model-generated
+      // feature importance or risk-driver scores.
       factors: [
-        { label: 'Carrier Capacity Utilization', score: Math.min(98, Math.round(supCapacity * 0.92)) },
-        { label: 'Route Distance & Cold-Chain Exposure', score: Math.min(95, Math.round((supDistance / 500) * 100)) },
-        { label: 'Supplier Reliability Deficit', score: Math.min(95, Math.round((100 - supReliability) * 2.4)) }
+        {
+          label: 'Supplier Reliability (Input)',
+          score: Number(supReliability)
+        },
+        {
+          label: 'Capacity Utilization (Input)',
+          score: Number(supCapacity)
+        },
+        {
+          label: 'Transport Risk (Input)',
+          score: Math.round(Number(supTransportRisk) * 100)
+        }
       ]
     });
-    showToast('Delay Risk Calculated', `Predicted ${rawProb}% delay probability (${riskLevel} Risk)`);
-  };
+
+    showToast(
+      'Prediction Complete',
+      `Model estimated ${probability}% delay probability.`
+    );
+
+  } catch (error) {
+    console.error('Supplier delay prediction error:', error);
+
+    showToast(
+      'Prediction Failed',
+      error.message || 'Could not connect to the backend.'
+    );
+  }
+};
+
+
+    
 
   // --------------------------------------------------------------------------
   // FEATURE 4 STATE: INTER-STORE STOCK TRANSFER
   // --------------------------------------------------------------------------
   const [donorStoreId, setDonorStoreId] = useState('ST-01');
   const [receiverStoreId, setReceiverStoreId] = useState('ST-02');
-  const [transfers, setTransfers] = useState(INITIAL_TRANSFERS);
+  const [transfers, setTransfers] = useState([]);
+  const [isLoadingTransfers, setIsLoadingTransfers] = useState(false);
 
-  const handleApproveTransfer = (id) => {
-    setTransfers((prev) =>
-      prev.map((trf) => (trf.id === id ? { ...trf, status: 'Dispatched' } : trf))
+  
+const handleApproveTransfer = async (id) => {
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:8000/api/transfers/${id}/approve`,
+      {
+        method: 'POST'
+      }
     );
-    showToast('Transfer Dispatched', `Fleet manifest ${id} scheduled for inter-store rebalancing.`);
-  };
 
-  const handleCreateCustomTransfer = () => {
-    if (donorStoreId === receiverStoreId) {
-      showToast('Invalid Route', 'Donor and Receiver stores must be different locations.');
-      return;
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Transfer approval failed');
     }
+
+    // Refresh transfer records from the database
+    const refreshResponse = await fetch(
+      'http://127.0.0.1:8000/api/transfers/'
+    );
+
+    if (!refreshResponse.ok) {
+      throw new Error('Transfer approved, but refreshing records failed.');
+    }
+
+    const refreshData = await refreshResponse.json();
+
+    const formattedTransfers = refreshData.transfers.map((transfer) => ({
+      id: transfer.id,
+      product: transfer.product_name,
+      sku: transfer.product_id,
+      donor: transfer.donor_store,
+      receiver: transfer.receiver_store,
+      donorSurplus: transfer.donor_surplus,
+      receiverShortage: transfer.receiver_shortage,
+      recommendedQty: transfer.recommended_qty,
+      distanceKm: transfer.distance_km,
+      urgency: transfer.urgency,
+      status: transfer.status
+    }));
+
+    setTransfers(formattedTransfers);
+
+    showToast(
+      'Transfer Dispatched',
+      `${data.quantity_transferred} units successfully transferred.`
+    );
+
+  } catch (error) {
+    console.error('Transfer approval error:', error);
+    showToast('Approval Failed', error.message);
+  }
+};
+
+
+  
+const handleCreateCustomTransfer = async () => {
+  if (donorStoreId === receiverStoreId) {
+    showToast(
+      'Invalid Route',
+      'Donor and Receiver stores must be different locations.'
+    );
+    return;
+  }
+
+  try {
     const donorObj = STORES.find((s) => s.id === donorStoreId);
     const receiverObj = STORES.find((s) => s.id === receiverStoreId);
-    const newTrf = {
-      id: `TRF-${Math.floor(500 + Math.random() * 400)}`,
-      product: 'Cold-Pressed Extra Virgin Olive Oil',
-      sku: 'PRD-105',
-      donor: donorObj.name,
-      receiver: receiverObj.name,
-      donorSurplus: 88,
-      receiverShortage: 60,
-      recommendedQty: 55,
-      distanceKm: 14.2,
-      urgency: 'Medium',
-      status: 'Recommended'
-    };
-    setTransfers((prev) => [newTrf, ...prev]);
-    showToast('Transfer Route Generated', `Balanced surplus from ${donorObj.name} to ${receiverObj.name}`);
-  };
+
+    const response = await fetch(
+      'http://127.0.0.1:8000/api/transfers/',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          product_id: 'PRD-105',
+          donor_store_id: donorStoreId,
+          receiver_store_id: receiverStoreId,
+          recommended_qty: 55,
+          distance_km: 14.2
+        })
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Could not create transfer.');
+    }
+
+    // Fetch the newly saved transfer records
+    const refreshResponse = await fetch(
+      'http://127.0.0.1:8000/api/transfers/'
+    );
+
+    if (!refreshResponse.ok) {
+      throw new Error('Transfer created, but refreshing records failed.');
+    }
+
+    const refreshData = await refreshResponse.json();
+
+    const formattedTransfers = refreshData.transfers.map((transfer) => ({
+      id: transfer.id,
+      product: transfer.product_name,
+      sku: transfer.product_id,
+      donor: transfer.donor_store,
+      receiver: transfer.receiver_store,
+      donorSurplus: transfer.donor_surplus,
+      receiverShortage: transfer.receiver_shortage,
+      recommendedQty: transfer.recommended_qty,
+      distanceKm: transfer.distance_km,
+      urgency: transfer.urgency,
+      status: transfer.status
+    }));
+
+    setTransfers(formattedTransfers);
+
+    showToast(
+      'Transfer Created',
+      `New transfer from ${donorObj.name} to ${receiverObj.name} saved successfully.`
+    );
+
+  } catch (error) {
+    console.error('Custom transfer error:', error);
+    showToast('Transfer Creation Failed', error.message);
+  }
+};
+
 
   // --------------------------------------------------------------------------
   // FEATURE 5 STATE: WHAT-IF ANALYSIS
@@ -2160,7 +2393,7 @@ const handleDeleteExpiryProduct = async (id) => {
                 <div className="lg:col-span-5 rounded-3xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-6 shadow-xl flex flex-col justify-between">
                   <div>
                     <h2 className="text-lg font-bold text-white">Delay Probability Assessment</h2>
-                    <p className="text-xs text-slate-300 mt-0.5">Simulated arrival variance output</p>
+                    <p className="text-xs text-slate-300 mt-0.5">Machine Learning Prediction Results</p>
                   </div>
 
                   {/* Radial Gauge */}
@@ -2204,15 +2437,16 @@ const handleDeleteExpiryProduct = async (id) => {
                     </div>
 
                     <div className="mt-3 text-center">
-                      <span className="text-xs text-slate-300">Estimated Schedule Slippage: </span>
-                      <span className="text-sm font-bold text-white">+{delayResult.estDelayHours} Hours</span>
+                       <span className="text-sm font-bold text-white">
+                          Delay Probability: {delayResult.probability}%
+                        </span>
                     </div>
                   </div>
 
                   {/* Risk Factor Breakdown */}
                   <div className="space-y-3 bg-slate-950/60 rounded-2xl p-4 border border-white/10">
                     <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                      Key Risk Drivers
+                      Input Conditions
                     </div>
                     {delayResult.factors.map((f) => (
                       <div key={f.label}>
@@ -2660,3 +2894,4 @@ const handleDeleteExpiryProduct = async (id) => {
     </div>
   );
 }
+

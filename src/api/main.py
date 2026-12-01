@@ -1,11 +1,13 @@
 
 
 
+from src.api.supplier_delay_routes import router as supplier_delay_router
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from src.api.expiry_routes import router as expiry_router
 from src.api.ocr_routes import router as ocr_router
-
+from src.api.transfer_routes import router as transfer_router
 
 app = FastAPI(
     title="StockWise AI API",
@@ -13,6 +15,17 @@ app = FastAPI(
     version="1.0.0"
 )
 
+# Allow React frontend to communicate with FastAPI
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.get("/")
 def home():
@@ -21,7 +34,6 @@ def home():
         "status": "running"
     }
 
-
 @app.get("/health")
 def health_check():
     return {
@@ -29,7 +41,7 @@ def health_check():
         "project": "StockWise AI"
     }
 
-
-# Register API routes
 app.include_router(expiry_router)
 app.include_router(ocr_router)
+app.include_router(supplier_delay_router)
+app.include_router(transfer_router)
