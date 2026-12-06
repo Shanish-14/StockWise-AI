@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.api.expiry_routes import router as expiry_router
 from src.api.ocr_routes import router as ocr_router
 from src.api.transfer_routes import router as transfer_router
+from src.api.demand_routes import router as demand_router
 
 app = FastAPI(
     title="StockWise AI API",
@@ -45,3 +46,4 @@ app.include_router(expiry_router)
 app.include_router(ocr_router)
 app.include_router(supplier_delay_router)
 app.include_router(transfer_router)
+app.include_router(demand_router)
