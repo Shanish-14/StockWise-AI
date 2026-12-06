@@ -482,6 +482,48 @@ export default function App() {
   const [globalSearch, setGlobalSearch] = useState('');
   const [selectedStoreGlobal, setSelectedStoreGlobal] = useState('ALL');
   const [toastMessage, setToastMessage] = useState(null);
+  // Live inventory data for What-if Analysis
+  const [inventoryRecords, setInventoryRecords] = useState([]);
+  const [isLoadingInventory, setIsLoadingInventory] = useState(false);
+  const [inventoryError, setInventoryError] = useState('');
+  // Fetch live inventory for What-if Analysis
+useEffect(() => {
+  const fetchInventory = async () => {
+    try {
+      setIsLoadingInventory(true);
+      setInventoryError('');
+
+      const response = await fetch(
+        'http://127.0.0.1:8000/api/transfers/inventory'
+      );
+
+      if (!response.ok) {
+        throw new Error('Failed to fetch inventory');
+      }
+
+      const data = await response.json();
+
+      if (!Array.isArray(data.inventory)) {
+        throw new Error('Invalid inventory response format');
+      }
+
+      setInventoryRecords(data.inventory);
+
+      console.log(
+        'What-if inventory loaded:',
+        data.inventory.length,
+        'records'
+      );
+    } catch (error) {
+      console.error('What-if inventory loading error:', error);
+      setInventoryError(error.message);
+    } finally {
+      setIsLoadingInventory(false);
+    }
+  };
+
+  fetchInventory();
+}, []);
 
   // Preload all 6 supermarket background images on initial mount
     Object.values(PAGE_BACKGROUNDS).forEach((bg) => {
@@ -1207,8 +1249,11 @@ const handleCreateCustomTransfer = async () => {
   const [leadTimeBufferDays, setLeadTimeBufferDays] = useState(3);
 
   const whatIfMetrics = useMemo(() => {
-    const baselineDailyDemand = 1395; // sum across core SKUs
-    const currentOnHand = 15200;
+    const baselineDailyDemand = 1395; // Temporary until demand API integration
+const currentOnHand = inventoryRecords.reduce(
+  (total, item) => total + Number(item.quantity || 0),
+  0
+);
     const simulatedDailyDemand = Math.round(baselineDailyDemand * (1 + demandDeltaPct / 100));
     const requiredStock = simulatedDailyDemand * (targetCoverageDays + leadTimeBufferDays);
     const netBalance = currentOnHand - requiredStock;
@@ -1220,13 +1265,31 @@ const handleCreateCustomTransfer = async () => {
       Math.min(34.5, Number(((surplusUnits / Math.max(currentOnHand, 1)) * 28 + (demandDeltaPct < 0 ? Math.abs(demandDeltaPct) * 0.25 : 0)).toFixed(1)))
     );
 
-    const categoryComparison = [
-      { category: 'Fresh Produce', baseline: 2240, simulated: Math.round(2240 * (1 + demandDeltaPct / 100) * (targetCoverageDays / 10)) },
-      { category: 'Dairy & Chilled', baseline: 3780, simulated: Math.round(3780 * (1 + demandDeltaPct / 100) * (targetCoverageDays / 10)) },
-      { category: 'Artisan Bakery', baseline: 1470, simulated: Math.round(1470 * (1 + demandDeltaPct / 100) * (targetCoverageDays / 10)) },
-      { category: 'Fresh Seafood', baseline: 1015, simulated: Math.round(1015 * (1 + demandDeltaPct / 100) * (targetCoverageDays / 10)) },
-      { category: 'Pantry & Gourmet', baseline: 1260, simulated: Math.round(1260 * (1 + demandDeltaPct / 100) * (targetCoverageDays / 10)) }
-    ];
+    const categoryLabels = {
+  'In-Store Bakery': 'Artisan Bakery',
+  'Seafood Counter': 'Fresh Seafood'
+};
+
+const categoryTotals = inventoryRecords.reduce((totals, item) => {
+  const category = item.category || 'Other';
+
+  totals[category] =
+    (totals[category] || 0) + Number(item.quantity || 0);
+
+  return totals;
+}, {});
+
+const categoryComparison = Object.entries(categoryTotals).map(
+  ([category, baseline]) => ({
+    category: categoryLabels[category] || category,
+    baseline,
+    simulated: Math.round(
+      baseline *
+      (1 + demandDeltaPct / 100) *
+      (targetCoverageDays / 10)
+    )
+  })
+);
 
     return {
       baselineDailyDemand,
@@ -1239,7 +1302,7 @@ const handleCreateCustomTransfer = async () => {
       wasteRiskPct,
       categoryComparison
     };
-  }, [demandDeltaPct, targetCoverageDays, leadTimeBufferDays]);
+ }, [demandDeltaPct, targetCoverageDays, leadTimeBufferDays, inventoryRecords]);
 
   // --------------------------------------------------------------------------
   // OVERVIEW CHART DATA
