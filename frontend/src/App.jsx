@@ -484,7 +484,7 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState(null);
   // Live inventory data for What-if Analysis
   const [inventoryRecords, setInventoryRecords] = useState([]);
-  const [isLoadingInventory, setIsLoadingInventory] = useState(false);
+  const [isLoadingInventory, setIsLoadingInventory] = useState(true);
   const [inventoryError, setInventoryError] = useState('');
   // Fetch live inventory for What-if Analysis
 useEffect(() => {
@@ -507,6 +507,19 @@ useEffect(() => {
         throw new Error('Invalid inventory response format');
       }
 
+      if (data.inventory.length === 0) {
+        throw new Error('No inventory records were returned.');
+      }
+
+      if (data.inventory.some((item) => (
+        !item
+        || typeof item.quantity !== 'number'
+        || !Number.isFinite(item.quantity)
+        || item.quantity < 0
+      ))) {
+        throw new Error('Inventory response contains invalid quantity values.');
+      }
+
       setInventoryRecords(data.inventory);
 
       console.log(
@@ -516,7 +529,12 @@ useEffect(() => {
       );
     } catch (error) {
       console.error('What-if inventory loading error:', error);
-      setInventoryError(error.message);
+      setInventoryRecords([]);
+      setInventoryError(
+        error instanceof Error
+          ? error.message
+          : 'An unexpected error occurred while loading inventory.'
+      );
     } finally {
       setIsLoadingInventory(false);
     }
@@ -1269,22 +1287,30 @@ const handleCreateCustomTransfer = async () => {
   // --------------------------------------------------------------------------
   // FEATURE 5 STATE: WHAT-IF ANALYSIS
   // --------------------------------------------------------------------------
+  const [baselineDailyDemandInput, setBaselineDailyDemandInput] = useState('1395');
   const [demandDeltaPct, setDemandDeltaPct] = useState(20);
   const [targetCoverageDays, setTargetCoverageDays] = useState(12);
   const [leadTimeBufferDays, setLeadTimeBufferDays] = useState(3);
 
+  const baselineInput = baselineDailyDemandInput.trim();
+  const baselineDailyDemand = baselineInput === '' ? NaN : Number(baselineInput);
+  const isBaselineDailyDemandValid = Number.isFinite(baselineDailyDemand)
+    && baselineDailyDemand >= 0;
+
   const whatIfMetrics = useMemo(() => {
-    const baselineDailyDemand = 1395; // Temporary until demand API integration
-const currentOnHand = inventoryRecords.reduce(
-  (total, item) => total + Number(item.quantity || 0),
-  0
-);
-    const simulatedDailyDemand = Math.round(baselineDailyDemand * (1 + demandDeltaPct / 100));
-    const requiredStock = simulatedDailyDemand * (targetCoverageDays + leadTimeBufferDays);
-    const netBalance = currentOnHand - requiredStock;
-    const shortageUnits = netBalance < 0 ? Math.abs(netBalance) : 0;
-    const surplusUnits = netBalance > 0 ? netBalance : 0;
-    const revenueImpact = Math.round((simulatedDailyDemand - baselineDailyDemand) * 7 * 6.85);
+    if (isLoadingInventory || inventoryError || !isBaselineDailyDemandValid) return null;
+
+    const currentOnHand = inventoryRecords.reduce(
+      (total, item) => total + item.quantity,
+      0
+    );
+    const scenarioDailyDemand = baselineDailyDemand * (1 + demandDeltaPct / 100);
+    const requiredStock = Math.ceil(
+      scenarioDailyDemand * (targetCoverageDays + leadTimeBufferDays)
+    );
+    const shortageUnits = Math.max(requiredStock - currentOnHand, 0);
+    const surplusUnits = Math.max(currentOnHand - requiredStock, 0);
+    const revenueImpact = Math.round((scenarioDailyDemand - baselineDailyDemand) * 7 * 6.85);
     const wasteRiskPct = Math.max(
       2.1,
       Math.min(34.5, Number(((surplusUnits / Math.max(currentOnHand, 1)) * 28 + (demandDeltaPct < 0 ? Math.abs(demandDeltaPct) * 0.25 : 0)).toFixed(1)))
@@ -1299,35 +1325,39 @@ const categoryTotals = inventoryRecords.reduce((totals, item) => {
   const category = item.category || 'Other';
 
   totals[category] =
-    (totals[category] || 0) + Number(item.quantity || 0);
+    (totals[category] || 0) + item.quantity;
 
   return totals;
 }, {});
 
-const categoryComparison = Object.entries(categoryTotals).map(
-  ([category, baseline]) => ({
+const categoryInventory = Object.entries(categoryTotals).map(
+  ([category, currentOnHand]) => ({
     category: categoryLabels[category] || category,
-    baseline,
-    simulated: Math.round(
-      baseline *
-      (1 + demandDeltaPct / 100) *
-      (targetCoverageDays / 10)
-    )
+    currentOnHand
   })
 );
 
     return {
       baselineDailyDemand,
-      simulatedDailyDemand,
+      scenarioDailyDemand,
       currentOnHand,
       requiredStock,
       shortageUnits,
       surplusUnits,
       revenueImpact,
       wasteRiskPct,
-      categoryComparison
+      categoryInventory
     };
- }, [demandDeltaPct, targetCoverageDays, leadTimeBufferDays, inventoryRecords]);
+ }, [
+   baselineDailyDemand,
+   demandDeltaPct,
+   inventoryRecords,
+   inventoryError,
+   isBaselineDailyDemandValid,
+   isLoadingInventory,
+   leadTimeBufferDays,
+   targetCoverageDays
+ ]);
 
   // --------------------------------------------------------------------------
   // OVERVIEW CHART DATA
@@ -2752,9 +2782,10 @@ const categoryComparison = Object.entries(categoryTotals).map(
                     </button>
                     <button
                       onClick={() => {
-                        setDemandDeltaPct(0);
-                        setTargetCoverageDays(10);
-                        setLeadTimeBufferDays(2);
+                        setBaselineDailyDemandInput('1395');
+                        setDemandDeltaPct(20);
+                        setTargetCoverageDays(12);
+                        setLeadTimeBufferDays(3);
                       }}
                       className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 border border-white/15 text-xs font-semibold cursor-pointer"
                     >
@@ -2764,7 +2795,34 @@ const categoryComparison = Object.entries(categoryTotals).map(
                 </div>
 
                 {/* Sliders Grid */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-6">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6 pt-6">
+                  <div className="rounded-2xl bg-slate-950/60 border border-white/10 p-4">
+                    <label
+                      htmlFor="baseline-daily-demand"
+                      className="block text-xs font-semibold text-slate-300 mb-2"
+                    >
+                      Baseline Daily Demand Assumption
+                    </label>
+                    <input
+                      id="baseline-daily-demand"
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={baselineDailyDemandInput}
+                      onChange={(e) => setBaselineDailyDemandInput(e.target.value)}
+                      aria-invalid={!isBaselineDailyDemandValid}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
+                    />
+                    <p className="text-[10px] text-slate-400 mt-2">
+                      Planning input only; not a model forecast. Applies to all loaded inventory.
+                    </p>
+                    {!isBaselineDailyDemandValid && (
+                      <p role="alert" className="text-xs text-amber-200 mt-2">
+                        Enter a finite, nonnegative daily demand assumption.
+                      </p>
+                    )}
+                  </div>
+
                   <div className="rounded-2xl bg-slate-950/60 border border-white/10 p-4">
                     <div className="flex justify-between items-center mb-2">
                       <span className="text-xs font-semibold text-slate-300">Demand Surge / Drop (%)</span>
@@ -2829,110 +2887,119 @@ const categoryComparison = Object.entries(categoryTotals).map(
                 </div>
               </div>
 
-              {/* Impact Output Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
-                  <div className="text-xs font-semibold text-slate-300 uppercase">Simulated Daily Demand</div>
-                  <div className="text-2xl font-extrabold text-white mt-2">
-                    {whatIfMetrics.simulatedDailyDemand.toLocaleString()} u/day
-                  </div>
-                  <div className="text-xs text-slate-400 mt-1">
-                    Baseline: {whatIfMetrics.baselineDailyDemand.toLocaleString()} u/day
-                  </div>
+              {whatIfMetrics === null ? (
+                <div
+                  role={isLoadingInventory ? 'status' : 'alert'}
+                  className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-amber-400/30 px-5 py-4 text-sm text-amber-200"
+                >
+                  {isLoadingInventory
+                    ? 'Loading live inventory...'
+                    : inventoryError
+                      ? `What-if calculations unavailable: ${inventoryError}`
+                      : 'Enter a finite, nonnegative baseline daily demand to calculate this scenario.'}
                 </div>
-
-                <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
-                  <div className="text-xs font-semibold text-slate-300 uppercase">Projected Stockout Shortage</div>
-                  <div
-                    className={`text-2xl font-extrabold mt-2 ${
-                      whatIfMetrics.shortageUnits > 0 ? 'text-rose-400' : 'text-emerald-400'
-                    }`}
-                  >
-                    {whatIfMetrics.shortageUnits.toLocaleString()} units
-                  </div>
-                  <div className="text-xs text-slate-400 mt-1">
-                    {whatIfMetrics.shortageUnits > 0 ? 'Additional replenishment needed' : 'Zero stockout exposure'}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
-                  <div className="text-xs font-semibold text-slate-300 uppercase">Projected Holding Surplus</div>
-                  <div className="text-2xl font-extrabold text-sky-300 mt-2">
-                    {whatIfMetrics.surplusUnits.toLocaleString()} units
-                  </div>
-                  <div className="text-xs text-slate-400 mt-1">
-                    Spoilage / Waste Risk: {whatIfMetrics.wasteRiskPct}%
-                  </div>
-                </div>
-
-                <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
-                  <div className="text-xs font-semibold text-slate-300 uppercase">7-Day Revenue Delta</div>
-                  <div
-                    className={`text-2xl font-extrabold mt-2 ${
-                      whatIfMetrics.revenueImpact >= 0 ? 'text-emerald-300' : 'text-amber-300'
-                    }`}
-                  >
-                    {whatIfMetrics.revenueImpact >= 0
-                      ? `+$${whatIfMetrics.revenueImpact.toLocaleString()}`
-                      : `-$${Math.abs(whatIfMetrics.revenueImpact).toLocaleString()}`}
-                  </div>
-                  <div className="text-xs text-slate-400 mt-1">Vs. baseline weekly run-rate</div>
-                </div>
-              </div>
-
-              {/* Interactive Scenario Comparison Bar Visualization */}
-              <div className="rounded-3xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-6 shadow-xl">
-                <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
-                  <div>
-                    <h2 className="text-lg font-bold text-white">Baseline vs. What-If Required Stock by Department</h2>
-                    <p className="text-xs text-slate-300">
-                      Visualizing required inventory commitment across supermarket aisles
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-4 text-xs">
-                    <span className="flex items-center gap-1.5 text-slate-300">
-                      <span className="w-3 h-3 rounded bg-slate-500" /> Baseline Plan
-                    </span>
-                    <span className="flex items-center gap-1.5 text-emerald-300">
-                      <span className="w-3 h-3 rounded bg-emerald-400" /> Simulated Scenario
-                    </span>
-                  </div>
-                </div>
-
-                <div className="space-y-4">
-                  {whatIfMetrics.categoryComparison.map((cat) => {
-                    const maxBar = Math.max(cat.baseline, cat.simulated, 6000);
-                    const basePct = Math.min(100, Math.round((cat.baseline / maxBar) * 100));
-                    const simPct = Math.min(100, Math.round((cat.simulated / maxBar) * 100));
-
-                    return (
-                      <div key={cat.category} className="space-y-1.5">
-                        <div className="flex justify-between text-xs">
-                          <span className="font-bold text-white">{cat.category}</span>
-                          <span className="text-slate-300">
-                            Baseline: <strong>{cat.baseline.toLocaleString()}u</strong> → Simulated:{' '}
-                            <strong className="text-emerald-300">{cat.simulated.toLocaleString()}u</strong>
-                          </span>
-                        </div>
-                        <div className="space-y-1">
-                          <div className="w-full h-2.5 rounded-full bg-white/10 overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-slate-400 transition-all duration-300"
-                              style={{ width: `${basePct}%` }}
-                            />
-                          </div>
-                          <div className="w-full h-2.5 rounded-full bg-white/10 overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-all duration-300"
-                              style={{ width: `${simPct}%` }}
-                            />
-                          </div>
-                        </div>
+              ) : (
+                <>
+                  {/* Impact Output Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
+                      <div className="text-xs font-semibold text-slate-300 uppercase">Scenario Daily Demand</div>
+                      <div className="text-2xl font-extrabold text-white mt-2">
+                        {whatIfMetrics.scenarioDailyDemand.toLocaleString(undefined, { maximumFractionDigits: 2 })} u/day
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
+                      <div className="text-xs text-slate-400 mt-1">
+                        Planning assumption: {whatIfMetrics.baselineDailyDemand.toLocaleString(undefined, { maximumFractionDigits: 2 })} u/day
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
+                      <div className="text-xs font-semibold text-slate-300 uppercase">Aggregate Stock Shortage</div>
+                      <div
+                        className={`text-2xl font-extrabold mt-2 ${
+                          whatIfMetrics.shortageUnits > 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {whatIfMetrics.shortageUnits.toLocaleString()} units
+                      </div>
+                      <div className="text-xs text-slate-400 mt-1">
+                        {whatIfMetrics.shortageUnits > 0 ? 'Additional replenishment needed' : 'Zero stockout exposure'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
+                      <div className="text-xs font-semibold text-slate-300 uppercase">Aggregate Stock Surplus</div>
+                      <div className="text-2xl font-extrabold text-sky-300 mt-2">
+                        {whatIfMetrics.surplusUnits.toLocaleString()} units
+                      </div>
+                      <div className="text-xs text-slate-400 mt-1">
+                        Estimated Waste Risk: {whatIfMetrics.wasteRiskPct}%
+                      </div>
+                      <div className="text-xs text-slate-500 mt-1">
+                        Heuristic estimate; not based on expiry or waste records.
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-5">
+                      <div className="text-xs font-semibold text-slate-300 uppercase">Estimated 7-Day Revenue Impact</div>
+                      <div
+                        className={`text-2xl font-extrabold mt-2 ${
+                          whatIfMetrics.revenueImpact >= 0 ? 'text-emerald-300' : 'text-amber-300'
+                        }`}
+                      >
+                        {whatIfMetrics.revenueImpact >= 0
+                          ? `+$${whatIfMetrics.revenueImpact.toLocaleString()}`
+                          : `-$${Math.abs(whatIfMetrics.revenueImpact).toLocaleString()}`}
+                      </div>
+                      <div className="text-xs text-slate-400 mt-1">
+                        Estimate at $6.85/unit; not actual revenue data.
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Current Department Inventory Visualization */}
+                  <div className="rounded-3xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-6 shadow-xl">
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                      <div>
+                        <h2 className="text-lg font-bold text-white">Current On-hand Inventory by Department</h2>
+                        <p className="text-xs text-slate-300">
+                          Live inventory quantities grouped by department
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-4 text-xs">
+                        <span className="flex items-center gap-1.5 text-emerald-300">
+                          <span className="w-3 h-3 rounded bg-emerald-400" /> Current On-hand
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-4">
+                      {whatIfMetrics.categoryInventory.map((category) => {
+                        const sharePct = whatIfMetrics.currentOnHand > 0
+                          ? Math.round((category.currentOnHand / whatIfMetrics.currentOnHand) * 100)
+                          : 0;
+
+                        return (
+                          <div key={category.category} className="space-y-1.5">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-bold text-white">{category.category}</span>
+                              <span className="text-slate-300">
+                                <strong>{category.currentOnHand.toLocaleString()} units</strong>
+                                {' '}({sharePct}% of total on-hand)
+                              </span>
+                            </div>
+                            <div className="w-full h-2.5 rounded-full bg-white/10 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-all duration-300"
+                                style={{ width: `${sharePct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </main>
