@@ -32,6 +32,12 @@ import {
   Layers,
   MapPin
 } from 'lucide-react';
+import {
+  applyOcrPreset,
+  isSupportedOcrImage,
+  mergeOcrSuggestions,
+  scanExpiryImage
+} from './expiryOcr';
 
 // ============================================================================
 // HIGH-RESOLUTION SUPERMARKET PHOTOGRAPHY ASSETS (VERIFIED UNSPLASH URLS)
@@ -476,12 +482,130 @@ const InteractiveDemandChart = ({ data, height = 250 }) => {
 // ============================================================================
 // MAIN APPLICATION COMPONENT
 // ============================================================================
+const getExpiryStatusPresentation = (status, daysRemaining) => {
+  const normalizedStatus =
+    typeof status === 'string' ? status.trim().toLowerCase() : '';
+  const parsedDaysRemaining =
+    typeof daysRemaining === 'number'
+      ? daysRemaining
+      : typeof daysRemaining === 'string' && daysRemaining.trim() !== ''
+      ? Number(daysRemaining.trim())
+      : null;
+  const validDaysRemaining = Number.isInteger(parsedDaysRemaining)
+    ? parsedDaysRemaining
+    : null;
+
+  if (normalizedStatus === 'expired') {
+    return {
+      code: 'EXPIRED',
+      label:
+        validDaysRemaining !== null && validDaysRemaining < 0
+          ? `Expired (${Math.abs(validDaysRemaining)}d ago)`
+          : 'Expired'
+    };
+  }
+
+  if (normalizedStatus === 'expiring soon') {
+    return {
+      code: 'SOON',
+      label:
+        validDaysRemaining !== null && validDaysRemaining >= 0
+          ? `Expiring in ${validDaysRemaining}d`
+          : 'Expiring Soon'
+    };
+  }
+
+  if (normalizedStatus === 'safe') {
+    return {
+      code: 'SAFE',
+      label:
+        validDaysRemaining !== null && validDaysRemaining >= 0
+          ? `Safe (${validDaysRemaining}d left)`
+          : 'Safe'
+    };
+  }
+
+  return {
+    code: 'UNKNOWN',
+    label: 'Status unavailable'
+  };
+};
+
+const formatExpiryApiError = (status, detail) => {
+  const duplicateBatchMessage =
+    'This batch is already registered for this product and store.';
+
+  if (status === 409) {
+    return typeof detail === 'string' && detail.trim()
+      ? detail.trim()
+      : duplicateBatchMessage;
+  }
+
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((error) => {
+        if (!error || typeof error !== 'object') return '';
+
+        const message =
+          typeof error.msg === 'string'
+            ? error.msg.trim().replace(/^Value error,\s*/i, '')
+            : '';
+        if (!message) return '';
+
+        const fieldLabels = {
+          sku: 'SKU',
+          product_name: 'Product Name',
+          category: 'Category',
+          batch_number: 'Batch / Lot Code',
+          quantity: 'Quantity',
+          expiry_date: 'Expiry Date',
+          store: 'Store'
+        };
+        const fields = Array.isArray(error.loc)
+          ? error.loc
+              .filter((part) => typeof part === 'string' && part !== 'body')
+              .map((part) => fieldLabels[part] || part.replaceAll('_', ' '))
+          : [];
+
+        return fields.length ? `${fields.join(' / ')}: ${message}` : message;
+      })
+      .filter(Boolean);
+
+    if (messages.length) return messages.join('; ');
+  }
+
+  if (typeof detail === 'string' && detail.trim()) return detail.trim();
+
+  return 'Could not save product. Please check the entered information and try again.';
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
   const [selectedStoreGlobal, setSelectedStoreGlobal] = useState('ALL');
   const [toastMessage, setToastMessage] = useState(null);
+  const [isExpiryNotificationsOpen, setIsExpiryNotificationsOpen] = useState(false);
+  const expiryNotificationsRef = useRef(null);
+
+  useEffect(() => {
+    if (!isExpiryNotificationsOpen) return undefined;
+
+    const closeOnOutsideClick = (event) => {
+      if (
+        expiryNotificationsRef.current &&
+        !expiryNotificationsRef.current.contains(event.target)
+      ) {
+        setIsExpiryNotificationsOpen(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', closeOnOutsideClick);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsideClick);
+    };
+  }, [isExpiryNotificationsOpen]);
+
   // Live inventory data for What-if Analysis
   const [inventoryRecords, setInventoryRecords] = useState([]);
   const [isLoadingInventory, setIsLoadingInventory] = useState(true);
@@ -576,6 +700,8 @@ useEffect(() => {
         batch: product.batch_number,
         qty: product.quantity,
         expiryDate: product.expiry_date,
+        expiryStatus: product.expiry_status,
+        daysRemaining: product.days_remaining,
         store: product.store || 'Downtown Flagship #01'
       }));
 
@@ -723,6 +849,10 @@ useEffect(() => {
   
   const [expiryItems, setExpiryItems] = useState([]);
   const [isLoadingExpiry, setIsLoadingExpiry] = useState(true);
+  const [isSubmittingExpiry, setIsSubmittingExpiry] = useState(false);
+  const expirySubmitInFlight = useRef(false);
+  const [deletingExpiryProductId, setDeletingExpiryProductId] = useState(null);
+  const deletingExpiryProductIdRef = useRef(null);
   const [expiryFilter, setExpiryFilter] = useState('ALL');
   const [isScanningOcr, setIsScanningOcr] = useState(false);
   const [ocrResultBanner, setOcrResultBanner] = useState(null);
@@ -738,17 +868,6 @@ useEffect(() => {
   });
   const [formError, setFormError] = useState('');
 
-  const referenceToday = new Date('2026-11-26T00:00:00');
-
-  const getExpiryStatus = (dateStr) => {
-    const target = new Date(`${dateStr}T00:00:00`);
-    const diffDays = Math.ceil((target - referenceToday) / (1000 * 60 * 60 * 24));
-    if (diffDays < 0) return { code: 'EXPIRED', label: `Expired (${Math.abs(diffDays)}d ago)`, days: diffDays };
-    if (diffDays <= 5) return { code: 'SOON', label: `Expiring in ${diffDays}d`, days: diffDays };
-    return { code: 'SAFE', label: `Safe (${diffDays}d left)`, days: diffDays };
-  };
-
-  
 const triggerOcrScan = async (file, fileName = '') => {
   if (!file) {
     showToast('No Image Selected', 'Please upload a product image.');
@@ -757,49 +876,49 @@ const triggerOcrScan = async (file, fileName = '') => {
 
   setIsScanningOcr(true);
   setOcrResultBanner(null);
-  setUploadedPreviewName(fileName || file.name);
+  setUploadedPreviewName(fileName || file.name || 'Uploaded image');
 
   try {
-    const formData = new FormData();
-    formData.append('image', file);
+    const data = await scanExpiryImage(file);
+    const validSuggestions = mergeOcrSuggestions({}, data);
+    const hasExpirySuggestion = Boolean(validSuggestions.expiryDate);
+    const hasBatchSuggestion = Boolean(validSuggestions.batch);
 
-    const response = await fetch(
-      'http://127.0.0.1:8000/api/expiry/scan',
-      {
-        method: 'POST',
-        body: formData
-      }
-    );
-
-    if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.detail || 'OCR scanning failed.');
-    }
-
-    const data = await response.json();
-
-    if (!data.suggested_expiry_date) {
-      throw new Error('No expiry date could be detected. Please enter it manually.');
+    if (!hasExpirySuggestion && !hasBatchSuggestion) {
+      const message = 'No reliable expiry date or batch/lot code was detected. Existing form values were kept; please review or enter them manually.';
+      setOcrResultBanner({
+        source: 'Manual review needed',
+        text: message
+      });
+      showToast('No Reliable OCR Suggestions', message);
+      return;
     }
 
     setNewProductForm((prev) => ({
-      ...prev,
-      expiryDate: data.suggested_expiry_date
+      ...mergeOcrSuggestions(prev, data)
     }));
 
+    const suggestions = [];
+    if (hasExpirySuggestion) {
+      suggestions.push(`expiry date: ${validSuggestions.expiryDate}`);
+    } else {
+      suggestions.push('no reliable expiry date detected');
+    }
+    if (hasBatchSuggestion) {
+      suggestions.push(`batch/lot code: ${validSuggestions.batch}`);
+    }
+    const message = `Suggested ${suggestions.join(' and ')}. Review and correct the editable fields before saving.`;
+
     setOcrResultBanner({
-      confidence: 'Date suggestion',
-      text: `Suggested expiry date: ${data.suggested_expiry_date}. Please verify the date on the package before saving.`
+      source: 'OCR suggestions',
+      text: message
     });
 
-    showToast(
-      'OCR Scan Complete',
-      `Suggested expiry date: ${data.suggested_expiry_date}`
-    );
+    showToast('OCR Suggestions Ready', message);
 
   } catch (error) {
     console.error('OCR scanning error:', error);
-    showToast('OCR Scan Failed', error.message);
+    showToast('OCR Scan Failed', error?.message || 'Please try another image or enter the values manually.');
   } finally {
     setIsScanningOcr(false);
   }
@@ -812,20 +931,14 @@ const handleFileUploadOcr = (e) => {
 
   if (!file) return;
 
-  const allowedTypes = [
-    'image/jpeg',
-    'image/png',
-    'image/webp'
-  ];
-
-  if (!allowedTypes.includes(file.type)) {
+  if (!isSupportedOcrImage(file)) {
     showToast('Invalid Image', 'Please upload a JPG, PNG, or WebP image.');
     e.target.value = '';
     return;
   }
 
   if (file.size > 10 * 1024 * 1024) {
-    showToast('File Too Large', 'Please upload an image smaller than 10 MB.');
+    showToast('File Too Large', 'Please upload an image no larger than 10 MiB.');
     e.target.value = '';
     return;
   }
@@ -836,32 +949,55 @@ const handleFileUploadOcr = (e) => {
   e.target.value = '';
 };
 
+const handleApplyOcrPreset = (preset) => {
+  setNewProductForm((prev) => applyOcrPreset(prev, preset));
+  const message = `${preset.label} sample values were applied to the editable form. This is sample data, not a real image scan; verify or replace the values before saving.`;
+  setOcrResultBanner({
+    source: 'Sample data',
+    text: message
+  });
+  showToast('Sample Data Applied', message);
+};
+
 // ADD EXPIRY PRODUCT TO DATABASE
 const handleAddExpiryProduct = async (e) => {
-  
+  e.preventDefault();
 
-  if (
-    !newProductForm.name.trim() ||
-    !newProductForm.sku.trim() ||
-    !newProductForm.qty ||
-    !newProductForm.expiryDate
-  ) {
-    setFormError(
-      'Please fill in SKU, Product Name, Quantity, and Expiry Date.'
-    );
+  if (expirySubmitInFlight.current) return;
+
+  const missingFields = [];
+  if (!newProductForm.sku.trim()) missingFields.push('Please enter SKU.');
+  if (!newProductForm.name.trim()) {
+    missingFields.push('Please enter Product Name.');
+  }
+  if (!newProductForm.batch.trim()) {
+    missingFields.push('Please enter Batch / Lot Code.');
+  }
+
+  const quantityText = newProductForm.qty.trim();
+  const quantity = Number(quantityText);
+  if (!quantityText || !Number.isInteger(quantity) || quantity <= 0) {
+    missingFields.push('Please enter a valid Quantity.');
+  }
+  if (!newProductForm.expiryDate.trim()) {
+    missingFields.push('Please select Expiry Date.');
+  }
+
+  if (missingFields.length > 0) {
+    setFormError(missingFields.join(' '));
     return;
   }
 
   setFormError('');
+  expirySubmitInFlight.current = true;
+  setIsSubmittingExpiry(true);
 
   const productData = {
     sku: newProductForm.sku.trim().toUpperCase(),
     product_name: newProductForm.name.trim(),
     category: newProductForm.category,
-    batch_number:
-      newProductForm.batch.trim() ||
-      `BCH-${Math.floor(1000 + Math.random() * 9000)}`,
-    quantity: parseInt(newProductForm.qty, 10),
+    batch_number: newProductForm.batch.trim(),
+    quantity,
     expiry_date: newProductForm.expiryDate,
     store: newProductForm.store
   };
@@ -878,12 +1014,12 @@ const handleAddExpiryProduct = async (e) => {
       }
     );
 
-    const result = await response.json();
+    const result = await response.json().catch(() => null);
 
     if (!response.ok) {
-      throw new Error(
-        result.detail || 'Failed to add product.'
-      );
+      const detail =
+        result && typeof result === 'object' ? result.detail : undefined;
+      throw new Error(formatExpiryApiError(response.status, detail));
     }
 
     // Reload products from the database
@@ -907,6 +1043,8 @@ const handleAddExpiryProduct = async (e) => {
       batch: product.batch_number,
       qty: product.quantity,
       expiryDate: product.expiry_date,
+      expiryStatus: product.expiry_status,
+      daysRemaining: product.days_remaining,
       store: product.store || 'Downtown Flagship #01'
     }));
 
@@ -934,14 +1072,24 @@ const handleAddExpiryProduct = async (e) => {
     console.error('Add product error:', error);
 
     setFormError(
-      error.message || 'Could not save product.'
+      error instanceof Error && error.message.trim()
+        ? error.message
+        : 'Could not save product. Please try again.'
     );
+  } finally {
+    expirySubmitInFlight.current = false;
+    setIsSubmittingExpiry(false);
   }
 };
 
 
 // DELETE EXPIRY PRODUCT FROM DATABASE
 const handleDeleteExpiryProduct = async (id) => {
+  if (deletingExpiryProductIdRef.current !== null) return;
+
+  deletingExpiryProductIdRef.current = id;
+  setDeletingExpiryProductId(id);
+
   try {
     const response = await fetch(
       `http://127.0.0.1:8000/api/expiry/${id}`,
@@ -974,6 +1122,9 @@ const handleDeleteExpiryProduct = async (id) => {
       'Delete Failed',
       error.message || 'Could not delete product.'
     );
+  } finally {
+    deletingExpiryProductIdRef.current = null;
+    setDeletingExpiryProductId(null);
   }
 };
 
@@ -1374,7 +1525,10 @@ const categoryInventory = Object.entries(categoryTotals).map(
   // Filtered Expiry Items
   const filteredExpiryItems = useMemo(() => {
     return expiryItems.filter((item) => {
-      const status = getExpiryStatus(item.expiryDate).code;
+      const status = getExpiryStatusPresentation(
+        item.expiryStatus,
+        item.daysRemaining
+      ).code;
       const matchesTab = expiryFilter === 'ALL' || status === expiryFilter;
       const q = globalSearch.trim().toLowerCase();
       const matchesSearch =
@@ -1391,13 +1545,31 @@ const categoryInventory = Object.entries(categoryTotals).map(
     let soon = 0;
     let safe = 0;
     expiryItems.forEach((item) => {
-      const code = getExpiryStatus(item.expiryDate).code;
+      const code = getExpiryStatusPresentation(
+        item.expiryStatus,
+        item.daysRemaining
+      ).code;
       if (code === 'EXPIRED') expired++;
       else if (code === 'SOON') soon++;
-      else safe++;
+      else if (code === 'SAFE') safe++;
     });
     return { expired, soon, safe, total: expiryItems.length };
   }, [expiryItems]);
+
+  const expiryNotifications = useMemo(() => (
+    expiryItems
+      .map((item) => ({
+        ...item,
+        statusPresentation: getExpiryStatusPresentation(
+          item.expiryStatus,
+          item.daysRemaining
+        )
+      }))
+      .filter((item) => (
+        item.statusPresentation.code === 'EXPIRED' ||
+        item.statusPresentation.code === 'SOON'
+      ))
+  ), [expiryItems]);
 
   const currentBg = PAGE_BACKGROUNDS[activeTab] || PAGE_BACKGROUNDS.overview;
 
@@ -1571,17 +1743,76 @@ const categoryInventory = Object.entries(categoryTotals).map(
                 ))}
               </select>
 
-              {/* Alerts Bell */}
-              <button
-                onClick={() => setActiveTab('expiry')}
-                className="relative p-2.5 rounded-xl bg-slate-950/65 border border-white/15 text-slate-200 hover:border-emerald-400/50 transition"
-                title="View Expiry Alerts"
-              >
-                <Bell className="w-4 h-4" />
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-bold flex items-center justify-center">
-                  {expiryCounts.expired + expiryCounts.soon}
-                </span>
-              </button>
+              {/* Expiry Notifications */}
+              <div className="relative" ref={expiryNotificationsRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsExpiryNotificationsOpen((isOpen) => !isOpen)}
+                  className="relative p-2.5 rounded-xl bg-slate-950/65 border border-white/15 text-slate-200 hover:border-emerald-400/50 transition"
+                  title="View Expiry Alerts"
+                  aria-label="Toggle expiry notifications"
+                  aria-expanded={isExpiryNotificationsOpen}
+                  aria-controls="expiry-notification-panel"
+                >
+                  <Bell className="w-4 h-4" />
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-bold flex items-center justify-center">
+                    {expiryNotifications.length}
+                  </span>
+                </button>
+
+                {isExpiryNotificationsOpen && (
+                  <div
+                    id="expiry-notification-panel"
+                    className="absolute right-0 top-full z-50 mt-3 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-white/15 bg-[#081326]/95 p-4 shadow-2xl backdrop-blur-xl sm:w-96"
+                    role="region"
+                    aria-label="Expiry notifications"
+                  >
+                    <div className="mb-3 flex items-center justify-between">
+                      <h2 className="text-sm font-bold text-white">Expiry alerts</h2>
+                      <span className="rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-200">
+                        {expiryNotifications.length}
+                      </span>
+                    </div>
+
+                    {expiryNotifications.length === 0 ? (
+                      <div className="flex flex-col items-center rounded-xl border border-white/10 bg-white/5 px-4 py-6 text-center">
+                        <CheckCircle2 className="mb-2 h-5 w-5 text-emerald-300" />
+                        <p className="text-sm font-semibold text-slate-100">You&apos;re all caught up</p>
+                        <p className="mt-1 text-xs text-slate-400">No expired or soon-to-expire batches.</p>
+                      </div>
+                    ) : (
+                      <div className="max-h-[65vh] space-y-2 overflow-y-auto">
+                        {expiryNotifications.map((notification) => (
+                          <button
+                            key={notification.id}
+                            type="button"
+                            onClick={() => {
+                              setExpiryFilter(notification.statusPresentation.code);
+                              setActiveTab('expiry');
+                              setIsExpiryNotificationsOpen(false);
+                            }}
+                            className="w-full rounded-xl border border-white/10 bg-white/5 p-3 text-left transition hover:border-emerald-400/40 hover:bg-white/10"
+                          >
+                            <span className="block truncate text-sm font-semibold text-white">
+                              {notification.name}
+                            </span>
+                            <span className="mt-1 block text-xs text-slate-400">
+                              Batch {notification.batch}
+                            </span>
+                            <span className={`mt-2 inline-flex rounded-full border px-2 py-1 text-xs font-medium ${
+                              notification.statusPresentation.code === 'EXPIRED'
+                                ? 'border-rose-400/40 bg-rose-500/20 text-rose-300'
+                                : 'border-amber-400/40 bg-amber-500/20 text-amber-300'
+                            }`}>
+                              {notification.statusPresentation.label}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </header>
@@ -1643,7 +1874,7 @@ const categoryInventory = Object.entries(categoryTotals).map(
                   {
                     title: 'Expiry Alerts',
                     value: `${expiryCounts.expired + expiryCounts.soon} Items`,
-                    sub: `${expiryCounts.expired} expired • ${expiryCounts.soon} expiring ≤ 5d`,
+                    sub: `${expiryCounts.expired} expired • ${expiryCounts.soon} expiring ≤ 30d`,
                     icon: AlertTriangle,
                     accent: 'text-amber-400',
                     onClick: () => setActiveTab('expiry')
@@ -2053,14 +2284,14 @@ const categoryInventory = Object.entries(categoryTotals).map(
                       Packaging Expiry Label Scanner
                     </h2>
                     <p className="text-xs text-slate-300 mt-1">
-                      Upload a product label photo or test with a sample supermarket label preset to extract batch & expiry dates.
+                      Upload a product label photo for OCR suggestions, or apply sample product data directly to the editable form.
                     </p>
 
                     {/* Upload Dropzone */}
                     <label className="mt-4 block cursor-pointer rounded-2xl border-2 border-dashed border-emerald-400/45 hover:border-emerald-300 bg-slate-950/60 p-5 text-center transition relative overflow-hidden">
                       <input
                         type="file"
-                        accept="image/*"
+                        accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                         onChange={handleFileUploadOcr}
                         className="hidden"
                       />
@@ -2088,14 +2319,14 @@ const categoryInventory = Object.entries(categoryTotals).map(
                     {/* Quick Sample OCR Presets */}
                     <div className="mt-4">
                       <span className="text-xs font-semibold text-slate-300 block mb-2">
-                        Or simulate instant OCR scan with sample labels:
+                        Sample product data (not an image scan):
                       </span>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         {OCR_SCAN_PRESETS.map((preset) => (
                           <button
                             key={preset.id}
                             type="button"
-                            onClick={() => triggerOcrScan(preset)}
+                            onClick={() => handleApplyOcrPreset(preset)}
                             className="p-2.5 rounded-xl bg-white/8 hover:bg-emerald-500/20 border border-white/12 hover:border-emerald-400/50 text-left transition cursor-pointer"
                           >
                             <div className="text-[10px] font-bold text-emerald-300">{preset.badge}</div>
@@ -2109,8 +2340,8 @@ const categoryInventory = Object.entries(categoryTotals).map(
                   {ocrResultBanner && (
                     <div className="mt-4 rounded-xl bg-emerald-500/20 border border-emerald-400/45 p-3 text-xs text-emerald-200">
                       <div className="font-bold flex items-center justify-between">
-                        <span>OCR Extraction Verified</span>
-                        <span>{ocrResultBanner.confidence}</span>
+                        <span>Suggestions — verify before saving</span>
+                        <span>{ocrResultBanner.source}</span>
                       </div>
                       <p className="mt-1 text-emerald-100">{ocrResultBanner.text}</p>
                     </div>
@@ -2130,7 +2361,7 @@ const categoryInventory = Object.entries(categoryTotals).map(
                     </div>
                   )}
 
-                  <form onSubmit={handleAddExpiryProduct} className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <form onSubmit={handleAddExpiryProduct} noValidate className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-300 mb-1">Product SKU *</label>
                       <input
@@ -2166,10 +2397,11 @@ const categoryInventory = Object.entries(categoryTotals).map(
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1">Batch / Lot Code</label>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1">Batch / Lot Code *</label>
                       <input
                         type="text"
                         placeholder="e.g., BCH-9044"
+                        required
                         value={newProductForm.batch}
                         onChange={(e) => setNewProductForm({ ...newProductForm, batch: e.target.value })}
                         className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
@@ -2212,10 +2444,11 @@ const categoryInventory = Object.entries(categoryTotals).map(
                       </div>
                       <button
                         type="submit"
-                        className="mt-5 px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-bold text-sm shadow-lg shadow-emerald-500/25 flex items-center gap-2 transition cursor-pointer"
+                        disabled={isSubmittingExpiry}
+                        className="mt-5 px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-bold text-sm shadow-lg shadow-emerald-500/25 flex items-center gap-2 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                       >
                         <Plus className="w-4 h-4" />
-                        <span>Add to Inventory</span>
+                        <span>{isSubmittingExpiry ? 'Adding...' : 'Add to Inventory'}</span>
                       </button>
                     </div>
                   </form>
@@ -2227,7 +2460,7 @@ const categoryInventory = Object.entries(categoryTotals).map(
                 <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
                   <div>
                     <h2 className="text-lg font-bold text-white">Perishable Stock Ledger</h2>
-                    <p className="text-xs text-slate-300">Reference Date: Nov 26, 2026 • Real-time shelf life categorization</p>
+                    <p className="text-xs text-slate-300">Expiry status and remaining shelf life</p>
                   </div>
 
                   {/* Category Filter Pills */}
@@ -2268,13 +2501,18 @@ const categoryInventory = Object.entries(categoryTotals).map(
                     </thead>
                     <tbody className="divide-y divide-white/10">
                       {filteredExpiryItems.map((item) => {
-                        const st = getExpiryStatus(item.expiryDate);
+                        const st = getExpiryStatusPresentation(
+                          item.expiryStatus,
+                          item.daysRemaining
+                        );
                         const badgeClass =
                           st.code === 'EXPIRED'
                             ? 'bg-rose-500/20 text-rose-300 border-rose-400/40'
                             : st.code === 'SOON'
                             ? 'bg-amber-500/20 text-amber-300 border-amber-400/40'
-                            : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+                            : st.code === 'SAFE'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                            : 'bg-slate-500/20 text-slate-300 border-slate-400/40';
 
                         return (
                           <tr key={item.id} className="hover:bg-white/5 transition">
@@ -2297,7 +2535,8 @@ const categoryInventory = Object.entries(categoryTotals).map(
                             <td className="py-3.5 px-4 text-right">
                               <button
                                 onClick={() => handleDeleteExpiryProduct(item.id)}
-                                className="p-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border border-rose-400/30 transition cursor-pointer"
+                                disabled={deletingExpiryProductId !== null}
+                                className="p-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border border-rose-400/30 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                 title="Delete Product Batch"
                               >
                                 <Trash2 className="w-4 h-4" />

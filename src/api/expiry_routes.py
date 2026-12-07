@@ -3,12 +3,13 @@
 from datetime import date
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from src.expiry.database import (
     add_product,
     get_products,
-    delete_product
+    delete_product,
+    DuplicateProductBatchError,
 )
 
 
@@ -27,6 +28,20 @@ class ProductCreate(BaseModel):
     quantity: int = Field(gt=0)
     expiry_date: date
     store: str = Field(default="Downtown Flagship #01")
+
+    @field_validator("sku", "product_name", "batch_number", "store")
+    @classmethod
+    def strip_required_text(cls, value: str, info: ValidationInfo):
+        value = value.strip()
+        if not value:
+            labels = {
+                "sku": "SKU",
+                "product_name": "Product name",
+                "batch_number": "Batch number",
+                "store": "Store",
+            }
+            raise ValueError(f"{labels[info.field_name]} must not be blank.")
+        return value
 
 
 # Calculate expiry status
@@ -71,15 +86,18 @@ def list_expiry_products():
 @router.post("/")
 def create_expiry_product(product: ProductCreate):
 
-    add_product(
-        product_name=product.product_name.strip(),
-        batch_number=product.batch_number.strip(),
-        quantity=product.quantity,
-        expiry_date=product.expiry_date.isoformat(),
-        sku=product.sku.strip().upper(),
-        category=product.category.strip(),
-        store=product.store.strip()
-    )
+    try:
+        add_product(
+            product_name=product.product_name,
+            batch_number=product.batch_number,
+            quantity=product.quantity,
+            expiry_date=product.expiry_date.isoformat(),
+            sku=product.sku.upper(),
+            category=product.category.strip(),
+            store=product.store
+        )
+    except DuplicateProductBatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return {
         "message": "Product added successfully",
@@ -90,21 +108,11 @@ def create_expiry_product(product: ProductCreate):
 # 3. Delete an expiry product
 @router.delete("/{product_id}")
 def remove_expiry_product(product_id: int):
-
-    products = get_products()
-
-    product_exists = any(
-        product["id"] == product_id
-        for product in products
-    )
-
-    if not product_exists:
+    if not delete_product(product_id):
         raise HTTPException(
             status_code=404,
             detail="Product not found"
         )
-
-    delete_product(product_id)
 
     return {
         "message": "Product deleted successfully",

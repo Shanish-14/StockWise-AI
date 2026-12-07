@@ -1,5 +1,6 @@
 
 
+from contextlib import contextmanager
 import sqlite3
 from pathlib import Path
 
@@ -10,14 +11,26 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = PROJECT_ROOT / "database" / "stockwise.db"
 
 
+class DuplicateProductBatchError(ValueError):
+    """Raised when a product batch is already registered at a store."""
+
+
+@contextmanager
 def get_connection():
-    """Create a connection to the SQLite database."""
+    """Yield a SQLite connection and close it after its transaction completes."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
 
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def init_db():
@@ -69,6 +82,25 @@ def add_product(
 ):
     """Save a new product in the database."""
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing_batch = connection.execute("""
+            SELECT id
+            FROM products
+            WHERE sku IS NOT NULL
+              AND batch_number IS NOT NULL
+              AND store IS NOT NULL
+              AND lower(trim(sku)) = lower(trim(?))
+              AND lower(trim(batch_number)) = lower(trim(?))
+              AND lower(trim(store)) = lower(trim(?))
+            LIMIT 1
+        """, (sku, batch_number, store)).fetchone()
+
+        if existing_batch is not None:
+            raise DuplicateProductBatchError(
+                "This batch is already registered for this product and store."
+            )
+
         connection.execute("""
             INSERT INTO products (
                 product_name,
@@ -103,14 +135,11 @@ def get_products():
     return [dict(product) for product in products]
 
 
-def delete_product(product_id):
+def delete_product(product_id: int) -> bool:
     """Delete a product using its database ID."""
     with get_connection() as connection:
-        connection.execute(
+        cursor = connection.execute(
             "DELETE FROM products WHERE id = ?",
             (product_id,)
         )
-
-
-# Create or upgrade the database when this module is imported
-init_db()
+        return cursor.rowcount > 0
