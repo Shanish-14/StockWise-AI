@@ -633,46 +633,71 @@ useEffect(() => {
   // --------------------------------------------------------------------------
   // FEATURE 1 STATE: DEMAND FORECASTING
   // --------------------------------------------------------------------------
-  const [fcProduct, setFcProduct] = useState(PRODUCTS[0].id);
-  const [fcStore, setFcStore] = useState(STORES[0].id);
-  const [fcDate, setFcDate] = useState('2026-12-03');
-  const [fcHorizon, setFcHorizon] = useState('7');
+  const [fcStore, setFcStore] = useState('');
+  const [fcModelProductId, setFcModelProductId] = useState('');
+  const [fcStatus, setFcStatus] = useState(null);
+  const [fcError, setFcError] = useState('');
+  const [demandPrediction, setDemandPrediction] = useState(null);
   const [fcLoading, setFcLoading] = useState(false);
-  const [fcSeed, setFcSeed] = useState(1);
 
-  const handleGenerateForecast = () => {
+  useEffect(() => {
+    const fetchDemandStatus = async () => {
+      try {
+        const response = await fetch('http://127.0.0.1:8000/api/demand/status');
+        if (!response.ok) throw new Error('Failed to load demand model status');
+        const status = await response.json();
+        setFcStatus(status);
+        if (!fcStore && Array.isArray(status.store_ids) && status.store_ids.length > 0) {
+          setFcStore(String(status.store_ids[0]));
+        }
+        if (!fcModelProductId && Array.isArray(status.product_ids) && status.product_ids.length > 0) {
+          setFcModelProductId(String(status.product_ids[0]));
+        }
+      } catch (error) {
+        setFcError(error.message);
+      }
+    };
+
+    fetchDemandStatus();
+  }, []);
+
+  const handleGenerateForecast = async () => {
+    if (!fcStore || !fcModelProductId) {
+      setFcError('Enter both a model store ID and model product ID.');
+      return;
+    }
+
     setFcLoading(true);
-    setTimeout(() => {
-      setFcSeed((s) => s + 1);
+    setFcError('');
+
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:8000/api/demand/predict?store_id=${encodeURIComponent(fcStore)}&product_id=${encodeURIComponent(fcModelProductId)}`
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.detail || 'Demand prediction failed');
+      }
+
+      setDemandPrediction(data);
+      showToast('Demand Forecast Updated', `Predicted demand: ${data.predicted_demand} units`);
+    } catch (error) {
+      setDemandPrediction(null);
+      setFcError(error.message);
+    } finally {
       setFcLoading(false);
-      const prod = PRODUCTS.find((p) => p.id === fcProduct);
-      showToast('Demand Forecast Updated', `Generated ${fcHorizon}-day projection for ${prod?.name}`);
-    }, 450);
+    }
   };
 
   const forecastSeries = useMemo(() => {
-    const prod = PRODUCTS.find((p) => p.id === fcProduct) || PRODUCTS[0];
-    const storeIndex = STORES.findIndex((s) => s.id === fcStore);
-    const storeFactor = [1.18, 0.94, 1.05, 0.88][storeIndex] || 1.0;
-    const days = parseInt(fcHorizon, 10) || 7;
-    const dayNames = ['Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed'];
+    if (!demandPrediction) return [];
 
-    return Array.from({ length: days }).map((_, idx) => {
-      const weekendBoost = idx % 7 === 2 || idx % 7 === 3 ? 1.24 : 1.0;
-      const wave = Math.sin((idx + fcSeed) * 0.85) * 0.09;
-      const predicted = Math.round(prod.baseDemand * storeFactor * weekendBoost * (1 + wave));
-      const hasActual = idx < Math.ceil(days * 0.55);
-      const actual = hasActual ? Math.round(predicted * (0.95 + ((idx * 7) % 10) * 0.011)) : null;
-      const margin = Math.round(predicted * 0.08);
-      return {
-        label: `${dayNames[idx % dayNames.length]} +${idx + 1}d`,
-        predicted,
-        actual,
-        lower: predicted - margin,
-        upper: predicted + margin
-      };
-    });
-  }, [fcProduct, fcStore, fcHorizon, fcSeed]);
+    return [{
+      label: demandPrediction.historical_date,
+      predicted: demandPrediction.predicted_demand,
+      actual: demandPrediction.actual_demand
+    }];
+  }, [demandPrediction]);
 
   // --------------------------------------------------------------------------
   // FEATURE 2 STATE: EXPIRY MANAGEMENT & OCR SCANNER
@@ -1307,34 +1332,14 @@ const categoryComparison = Object.entries(categoryTotals).map(
   // --------------------------------------------------------------------------
   // OVERVIEW CHART DATA
   // --------------------------------------------------------------------------
-  const [overviewTimeframe, setOverviewTimeframe] = useState('7D');
   const overviewChartData = useMemo(() => {
-    if (overviewTimeframe === '7D') {
-      return [
-        { label: 'Mon', actual: 4120, predicted: 4080 },
-        { label: 'Tue', actual: 4390, predicted: 4420 },
-        { label: 'Wed', actual: 4280, predicted: 4310 },
-        { label: 'Thu', actual: 4710, predicted: 4680 },
-        { label: 'Fri', actual: 5490, predicted: 5420 },
-        { label: 'Sat', actual: 6180, predicted: 6110 },
-        { label: 'Sun', actual: null, predicted: 5890 }
-      ];
-    }
-    if (overviewTimeframe === '30D') {
-      return [
-        { label: 'Wk 1', actual: 29400, predicted: 29100 },
-        { label: 'Wk 2', actual: 31200, predicted: 31500 },
-        { label: 'Wk 3', actual: 30800, predicted: 30600 },
-        { label: 'Wk 4', actual: null, predicted: 33400 }
-      ];
-    }
-    return [
-      { label: 'Sep', actual: 124000, predicted: 122500 },
-      { label: 'Oct', actual: 131500, predicted: 132000 },
-      { label: 'Nov', actual: 138900, predicted: 137800 },
-      { label: 'Dec (Est)', actual: null, predicted: 156400 }
-    ];
-  }, [overviewTimeframe]);
+    if (!demandPrediction) return [];
+    return [{
+      label: demandPrediction.historical_date,
+      actual: demandPrediction.actual_demand,
+      predicted: demandPrediction.predicted_demand
+    }];
+  }, [demandPrediction]);
 
   // Filtered Expiry Items
   const filteredExpiryItems = useMemo(() => {
@@ -1666,29 +1671,20 @@ const categoryComparison = Object.entries(categoryTotals).map(
                         <span>Chain-Wide Demand Forecast Trajectory</span>
                       </h2>
                       <p className="text-xs text-slate-300 mt-0.5">
-                        Actual POS unit velocity vs StockWise AI predicted demand (Sample Data)
+                        Latest real prediction generated in Demand Forecasting
                       </p>
                     </div>
-                    <div className="flex items-center gap-1.5 bg-slate-950/70 p-1 rounded-xl border border-white/10">
-                      {['7D', '30D', '90D'].map((tf) => (
-                        <button
-                          key={tf}
-                          onClick={() => setOverviewTimeframe(tf)}
-                          className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
-                            overviewTimeframe === tf
-                              ? 'bg-emerald-500 text-slate-950'
-                              : 'text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {tf}
-                        </button>
-                      ))}
-                    </div>
+                    <button
+                      onClick={() => setActiveTab('forecasting')}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 text-slate-950"
+                    >
+                      Open Forecasting
+                    </button>
                   </div>
 
                   <div className="flex items-center gap-5 text-xs mb-3">
                     <span className="flex items-center gap-2 text-emerald-300">
-                      <span className="w-3 h-0.5 bg-emerald-400 inline-block" /> AI Predicted Units
+                      <span className="w-3 h-0.5 bg-emerald-400 inline-block" /> Predicted Units
                     </span>
                     <span className="flex items-center gap-2 text-sky-300">
                       <span className="w-3 h-0.5 bg-sky-400 border-b border-dashed inline-block" /> Actual POS Sales
@@ -1870,7 +1866,7 @@ const categoryComparison = Object.entries(categoryTotals).map(
                       SKU Demand Forecasting
                     </h1>
                     <p className="text-sm text-slate-300 mt-1">
-                      Select a supermarket SKU, target branch, and forecast horizon to compare historical actuals against AI demand projections.
+                      Enter model identifiers to compare the latest historical demand with the real FastAPI prediction.
                     </p>
                   </div>
                   <button
@@ -1879,77 +1875,68 @@ const categoryComparison = Object.entries(categoryTotals).map(
                     className="px-6 py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-bold text-sm shadow-lg shadow-emerald-500/25 flex items-center gap-2 transition cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw className={`w-4 h-4 ${fcLoading ? 'animate-spin' : ''}`} />
-                    <span>{fcLoading ? 'Recalculating...' : 'Generate Forecast'}</span>
+                    <span>{fcLoading ? 'Predicting...' : 'Generate Forecast'}</span>
                   </button>
                 </div>
 
                 {/* Controls Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-6">
                   <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Product SKU</label>
-                    <select
-                      value={fcProduct}
-                      onChange={(e) => setFcProduct(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
-                    >
-                      {PRODUCTS.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Supermarket Branch</label>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Model Store ID</label>
                     <select
                       value={fcStore}
                       onChange={(e) => setFcStore(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
+                      disabled={!Array.isArray(fcStatus?.store_ids) || fcStatus.store_ids.length === 0}
                     >
-                      {STORES.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
+                      {(!Array.isArray(fcStatus?.store_ids) || fcStatus.store_ids.length === 0) && (
+                        <option value="">No store IDs available</option>
+                      )}
+                      {Array.isArray(fcStatus?.store_ids) && fcStatus.store_ids.map((id) => (
+                        <option key={id} value={id}>{id}</option>
                       ))}
                     </select>
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Target Start Date</label>
-                    <input
-                      type="date"
-                      value={fcDate}
-                      onChange={(e) => setFcDate(e.target.value)}
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Model Product ID</label>
+                    <select
+                      value={fcModelProductId}
+                      onChange={(e) => setFcModelProductId(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
-                    />
+                      disabled={!Array.isArray(fcStatus?.product_ids) || fcStatus.product_ids.length === 0}
+                    >
+                      {(!Array.isArray(fcStatus?.product_ids) || fcStatus.product_ids.length === 0) && (
+                        <option value="">No product IDs available</option>
+                      )}
+                      {Array.isArray(fcStatus?.product_ids) && fcStatus.product_ids.map((id) => (
+                        <option key={id} value={id}>{id}</option>
+                      ))}
+                    </select>
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Forecast Horizon</label>
-                    <select
-                      value={fcHorizon}
-                      onChange={(e) => setFcHorizon(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
-                    >
-                      <option value="7">7 Days (Short-Term Replenishment)</option>
-                      <option value="14">14 Days (Bi-Weekly Order Cycle)</option>
-                    </select>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">Model Status</label>
+                    <div className="px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-slate-200">
+                      {fcStatus ? `${fcStatus.status} · ${fcStatus.total_stores} stores · ${fcStatus.total_products} products` : 'Checking backend...'}
+                    </div>
                   </div>
                 </div>
+                {fcError && (
+                  <div className="mt-4 rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                    {fcError}
+                  </div>
+                )}
               </div>
 
               {/* Forecast Summary KPIs */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {(() => {
-                  const totalPredicted = forecastSeries.reduce((acc, d) => acc + d.predicted, 0);
-                  const peakDay = [...forecastSeries].sort((a, b) => b.predicted - a.predicted)[0];
-                  const selectedProd = PRODUCTS.find((p) => p.id === fcProduct) || PRODUCTS[0];
                   return [
-                    { label: 'Projected Total Demand', val: `${totalPredicted.toLocaleString()} units`, sub: `Over ${fcHorizon}-day window` },
-                    { label: 'Peak Demand Window', val: `${peakDay?.predicted} units`, sub: `Expected on ${peakDay?.label}` },
-                    { label: 'Recommended Safety Stock', val: `${selectedProd.safetyBuffer} units`, sub: 'Prevents weekend stockout' },
-                    { label: 'Model Confidence', val: '95.4%', sub: 'Sample demonstration metric' }
+                    { label: 'Predicted Demand', val: demandPrediction ? `${demandPrediction.predicted_demand} units` : 'No result', sub: demandPrediction ? `Store ${demandPrediction.store_id} · Product ${demandPrediction.product_id}` : 'Generate a prediction' },
+                    { label: 'Historical Demand', val: demandPrediction ? `${demandPrediction.actual_demand} units` : 'No result', sub: demandPrediction ? demandPrediction.historical_date : 'Awaiting API response' },
+                    { label: 'Available Stores', val: fcStatus ? fcStatus.total_stores : '—', sub: fcStatus ? 'From forecasting dataset' : 'Checking backend' },
+                    { label: 'Available Products', val: fcStatus ? fcStatus.total_products : '—', sub: fcStatus ? 'From forecasting dataset' : 'Checking backend' }
                   ].map((card, i) => (
                     <div key={i} className="rounded-2xl bg-[#081326]/72 backdrop-blur-xl border border-white/15 p-5">
                       <div className="text-xs font-semibold text-slate-300 uppercase">{card.label}</div>
@@ -1964,14 +1951,14 @@ const categoryComparison = Object.entries(categoryTotals).map(
               <div className="rounded-3xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-6 shadow-xl">
                 <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                   <div>
-                    <h2 className="text-lg font-bold text-white">Actual vs. Predicted Demand Curve</h2>
+                    <h2 className="text-lg font-bold text-white">Historical vs. Predicted Demand</h2>
                     <p className="text-xs text-slate-300">
-                      Shaded emerald band illustrates 95% prediction confidence interval
+                      Latest result returned by the demand forecasting model
                     </p>
                   </div>
                   <div className="flex items-center gap-4 text-xs">
                     <span className="flex items-center gap-1.5 text-emerald-300">
-                      <span className="w-3 h-3 rounded-sm bg-emerald-400/30 border border-emerald-400" /> Predicted + 95% CI
+                      <span className="w-3 h-3 rounded-sm bg-emerald-400/30 border border-emerald-400" /> Predicted
                     </span>
                     <span className="flex items-center gap-1.5 text-sky-300">
                       <span className="w-3 h-0.5 bg-sky-400" /> Historical Actual
@@ -1983,15 +1970,15 @@ const categoryComparison = Object.entries(categoryTotals).map(
 
               {/* Detailed Daily Breakdown Table */}
               <div className="rounded-3xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-6 shadow-xl overflow-x-auto">
-                <h3 className="text-base font-bold text-white mb-4">Daily Forecast & Variance Schedule</h3>
+                <h3 className="text-base font-bold text-white mb-4">Prediction Result</h3>
                 <table className="w-full text-left border-collapse text-sm">
                   <thead>
                     <tr className="border-b border-white/15 text-xs uppercase text-slate-300">
                       <th className="py-3 px-4">Interval</th>
                       <th className="py-3 px-4">Actual Sales</th>
                       <th className="py-3 px-4">AI Predicted</th>
-                      <th className="py-3 px-4">Confidence Range</th>
-                      <th className="py-3 px-4">Suggested Order Qty</th>
+                      <th className="py-3 px-4">Model</th>
+                      <th className="py-3 px-4">Store / Product IDs</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
@@ -2002,13 +1989,9 @@ const categoryComparison = Object.entries(categoryTotals).map(
                           {row.actual !== null ? `${row.actual} units` : 'Pending POS'}
                         </td>
                         <td className="py-3 px-4 font-bold text-emerald-300">{row.predicted} units</td>
+                        <td className="py-3 px-4 text-slate-300">{demandPrediction?.model || '—'}</td>
                         <td className="py-3 px-4 text-slate-300">
-                          {row.lower} – {row.upper} units
-                        </td>
-                        <td className="py-3 px-4">
-                          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 text-xs font-semibold">
-                            +{Math.round(row.predicted * 1.05)} units
-                          </span>
+                          {demandPrediction ? `${demandPrediction.store_id} / ${demandPrediction.product_id}` : '—'}
                         </td>
                       </tr>
                     ))}

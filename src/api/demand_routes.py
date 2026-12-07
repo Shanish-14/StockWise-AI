@@ -48,6 +48,8 @@ def demand_status():
             "total_records": len(data),
             "total_stores": int(data["store_id"].nunique()),
             "total_products": int(data["product_id"].nunique()),
+            "store_ids": sorted(int(value) for value in data["store_id"].dropna().unique()),
+            "product_ids": sorted(int(value) for value in data["product_id"].dropna().unique()),
             "latest_date": str(data["dt"].max().date())
         }
 
