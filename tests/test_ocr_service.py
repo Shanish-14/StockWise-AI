@@ -68,14 +68,23 @@ class ExpiryDateDetectorTests(unittest.TestCase):
         self.assertIsNone(result["suggested_batch_number"])
 
     def test_unlabeled_date_is_not_guessed_as_expiry(self):
-        result = self.scan([ocr_box("15/12/2026")])
+        for value in ("15/12/2026", "15 Dec 2026"):
+            with self.subTest(value=value):
+                result = self.scan([ocr_box(value)])
 
-        self.assertIsNone(result["suggested_expiry_date"])
-        self.assertEqual(result["detected_dates"][0]["label_type"], "unknown")
+                self.assertIsNone(result["suggested_expiry_date"])
+                self.assertEqual(result["detected_dates"][0]["label_type"], "unknown")
 
     def test_invalid_calendar_date_is_rejected(self):
-        self.assertIsNone(parse_product_date("31/02/2026"))
-        self.assertEqual(extract_dates([ocr_box("EXP 31/02/2026")]), [])
+        for value in (
+            "31/02/2026",
+            "2026-02-29",
+            "31 February 2026",
+            "February 30, 2026",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_product_date(value))
+                self.assertEqual(extract_dates([ocr_box(f"EXP {value}")]), [])
 
     def test_grocery_date_formats_are_recognized(self):
         expected = {
@@ -86,13 +95,52 @@ class ExpiryDateDetectorTests(unittest.TestCase):
             "15/12/26": "2026-12-15",
             "15-12-26": "2026-12-15",
             "15 Dec 2026": "2026-12-15",
+            "15 December 2026": "2026-12-15",
+            "DEC 15 2026": "2026-12-15",
+            "December 15, 2026": "2026-12-15",
+            "  15    dEcEmBeR   2026  ": "2026-12-15",
+            "dEc 15 2026": "2026-12-15",
             "Dec 15, 2026": "2026-12-15",
         }
 
         for value, normalized in expected.items():
             with self.subTest(value=value):
-                candidates = extract_dates([ocr_box(f"EXP {value}")])
-                self.assertEqual(candidates[0]["date"].isoformat(), normalized)
+                result = self.scan([ocr_box(f"EXP {value}")])
+
+                self.assertEqual(result["suggested_expiry_date"], normalized)
+                self.assertEqual(result["detected_dates"][0]["expiry_date"], normalized)
+                self.assertEqual(result["detected_dates"][0]["label_type"], "expiry")
+
+    def test_month_name_manufacturing_date_is_not_suggested_as_expiry(self):
+        result = self.scan([ocr_box("MFG DATE 15 December 2026")])
+
+        self.assertIsNone(result["suggested_expiry_date"])
+        self.assertEqual(result["detected_dates"][0]["expiry_date"], "2026-12-15")
+        self.assertEqual(result["detected_dates"][0]["label_type"], "manufacturing")
+
+    def test_month_name_expiry_is_selected_when_mfg_and_exp_are_both_present(self):
+        result = self.scan([
+            ocr_box("MFG 01 January 2026 EXP 15 December 2026"),
+        ])
+
+        self.assertEqual(result["suggested_expiry_date"], "2026-12-15")
+        labels = {
+            entry["expiry_date"]: entry["label_type"]
+            for entry in result["detected_dates"]
+        }
+        self.assertEqual(labels["2026-01-01"], "manufacturing")
+        self.assertEqual(labels["2026-12-15"], "expiry")
+
+    def test_supported_expiry_labels_associate_month_name_dates(self):
+        for label in ("EXP", "EXPIRY", "USE BY", "BEST BEFORE"):
+            with self.subTest(label=label):
+                result = self.scan([ocr_box(f"{label} 15 Dec 2026")])
+
+                self.assertEqual(result["suggested_expiry_date"], "2026-12-15")
+                self.assertEqual(
+                    result["detected_dates"][0]["label_type"],
+                    "expiry",
+                )
 
     def test_two_digit_year_pivot_is_consistent(self):
         self.assertEqual(parse_product_date("15/12/69").isoformat(), "2069-12-15")
@@ -106,6 +154,20 @@ class ExpiryDateDetectorTests(unittest.TestCase):
             ocr_box("12", x=160),
             ocr_box("/", x=180),
             ocr_box("2026", x=190),
+        ]
+
+        candidates = extract_dates(results)
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["date"].isoformat(), "2026-12-15")
+        self.assertEqual(candidates[0]["label_type"], "expiry")
+
+    def test_month_name_date_split_across_ocr_boxes_is_reassembled(self):
+        results = [
+            ocr_box("EXP", x=0),
+            ocr_box("15", x=40),
+            ocr_box("Dec", x=62),
+            ocr_box("2026", x=94),
         ]
 
         candidates = extract_dates(results)

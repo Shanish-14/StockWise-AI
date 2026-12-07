@@ -1,7 +1,7 @@
 import asyncio
 from io import BytesIO
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -61,6 +61,41 @@ class OcrRouteTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json(), self.successful_result)
                 scan.assert_called_once()
+
+    def test_month_name_expiry_flows_from_mocked_ocr_to_api_response(self):
+        reader = Mock()
+        reader.readtext.return_value = [
+            (
+                [[0, 0], [220, 0], [220, 20], [0, 20]],
+                "EXP 15 Dec 2026",
+                0.98,
+            ),
+        ]
+
+        with patch("src.api.ocr_service.get_reader", return_value=reader):
+            response = self.client.post(
+                "/api/expiry/scan",
+                files={"image": ("label.png", image_bytes("PNG"), "image/png")},
+            )
+
+        body = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["suggested_expiry_date"], "2026-12-15")
+        self.assertEqual(body["detected_dates"][0]["expiry_date"], "2026-12-15")
+        self.assertEqual(body["detected_dates"][0]["label_type"], "expiry")
+        self.assertEqual(
+            set(body),
+            {
+                "success",
+                "extracted_text",
+                "total_dates_found",
+                "detected_dates",
+                "suggested_expiry_date",
+                "suggested_batch_number",
+                "suggested_batch_confidence",
+            },
+        )
+        reader.readtext.assert_called_once()
 
     def test_empty_upload_is_rejected(self):
         response = self.client.post(
