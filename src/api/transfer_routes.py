@@ -62,6 +62,7 @@ def generate_recommendations():
     recommendations = []
 
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         inventory = connection.execute("""
             SELECT * FROM store_inventory
             ORDER BY product_id, store_id
@@ -99,6 +100,25 @@ def generate_recommendations():
                         continue
 
                     quantity = min(surplus, shortage)
+
+                    existing = connection.execute("""
+                        SELECT 1
+                        FROM stock_transfers
+                        WHERE product_id = ?
+                          AND donor_store_id = ?
+                          AND receiver_store_id = ?
+                          AND recommended_qty = ?
+                          AND status = 'Recommended'
+                        LIMIT 1
+                    """, (
+                        product_id,
+                        donor["store_id"],
+                        receiver["store_id"],
+                        quantity,
+                    )).fetchone()
+
+                    if existing is not None:
+                        continue
 
                     transfer_id = f"TRF-{uuid4().hex[:8].upper()}"
 
@@ -167,6 +187,7 @@ def create_custom_transfer(request: TransferCreate):
         )
 
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         donor = connection.execute("""
             SELECT * FROM store_inventory
             WHERE store_id = ? AND product_id = ?
@@ -207,6 +228,27 @@ def create_custom_transfer(request: TransferCreate):
         transfer_id = f"TRF-{uuid4().hex[:8].upper()}"
         urgency = get_urgency(shortage, receiver["safety_stock"])
 
+        existing = connection.execute("""
+            SELECT id
+            FROM stock_transfers
+            WHERE product_id = ?
+              AND donor_store_id = ?
+              AND receiver_store_id = ?
+              AND recommended_qty = ?
+              AND status = 'Recommended'
+            LIMIT 1
+        """, (
+            request.product_id,
+            request.donor_store_id,
+            request.receiver_store_id,
+            request.recommended_qty,
+        )).fetchone()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="An identical pending transfer already exists",
+            )
+
         connection.execute("""
             INSERT INTO stock_transfers (
                 id, product_id, product_name,
@@ -242,6 +284,7 @@ def create_custom_transfer(request: TransferCreate):
 @router.post("/{transfer_id}/approve")
 def approve_transfer(transfer_id: str):
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         transfer = connection.execute("""
             SELECT * FROM stock_transfers
             WHERE id = ?
@@ -300,7 +343,7 @@ def approve_transfer(transfer_id: str):
 
         # Both stock changes and transfer status update
         # are committed together in one SQLite transaction.
-        connection.execute("""
+        donor_update = connection.execute("""
             UPDATE store_inventory
             SET quantity = quantity - ?,
                 updated_at = CURRENT_TIMESTAMP
@@ -310,8 +353,13 @@ def approve_transfer(transfer_id: str):
             transfer["donor_store_id"],
             transfer["product_id"]
         ))
+        if donor_update.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Donor inventory changed during approval",
+            )
 
-        connection.execute("""
+        receiver_update = connection.execute("""
             UPDATE store_inventory
             SET quantity = quantity + ?,
                 updated_at = CURRENT_TIMESTAMP
@@ -321,8 +369,13 @@ def approve_transfer(transfer_id: str):
             transfer["receiver_store_id"],
             transfer["product_id"]
         ))
+        if receiver_update.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Receiver inventory changed during approval",
+            )
 
-        connection.execute("""
+        status_update = connection.execute("""
             UPDATE stock_transfers
             SET status = 'Dispatched',
                 dispatched_at = ?
@@ -331,6 +384,11 @@ def approve_transfer(transfer_id: str):
             datetime.now().isoformat(timespec="seconds"),
             transfer_id
         ))
+        if status_update.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Transfer status changed during approval",
+            )
 
     return {
         "message": "Transfer approved and inventory updated successfully",

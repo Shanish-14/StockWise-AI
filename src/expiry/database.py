@@ -70,6 +70,32 @@ def init_db():
                     f"ALTER TABLE products ADD COLUMN {column_name} {column_type}"
                 )
 
+        duplicate_count = connection.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT lower(trim(sku)), lower(trim(batch_number)),
+                       lower(trim(store)), COUNT(*) AS duplicates
+                FROM products
+                WHERE sku IS NOT NULL
+                  AND batch_number IS NOT NULL
+                  AND store IS NOT NULL
+                GROUP BY 1, 2, 3
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+        if duplicate_count == 0:
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_products_unique_batch_store
+                ON products(
+                    lower(trim(sku)),
+                    lower(trim(batch_number)),
+                    lower(trim(store))
+                )
+                WHERE sku IS NOT NULL
+                  AND batch_number IS NOT NULL
+                  AND store IS NOT NULL
+            """)
+
 
 def add_product(
     product_name,

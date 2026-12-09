@@ -1,2 +1,30 @@
-data
-/.venv
+# Datasets - exclude all except required runtime features
+/data/*
+!/data/processed/
+/data/processed/*
+!/data/processed/forecasting_features.parquet
+
+# Python virtual environment
+/.venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# Frontend dependencies and build files
+node_modules/
+frontend/dist/
+
+# Logs
+*.log
+# Local runtime database
+/database/stockwise.db
+/database/stockwise.db-journal
+/database/stockwise.db-wal
+/database/stockwise.db-shm

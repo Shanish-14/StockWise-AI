@@ -4,6 +4,9 @@ const OCR_IMAGE_TYPES_BY_EXTENSION = {
   png: 'image/png',
   webp: 'image/webp'
 };
+const API_BASE_URL =
+  import.meta.env?.VITE_API_BASE_URL
+  || 'http://127.0.0.1:8000';
 
 export function isSupportedOcrImage(file) {
   const extension = file?.name?.match(/\.([^.]+)$/)?.[1]?.toLowerCase();
@@ -25,7 +28,7 @@ export function createOcrFormData(file) {
 
 export async function scanExpiryImage(file, fetchImpl = fetch) {
   const response = await fetchImpl(
-    'http://127.0.0.1:8000/api/expiry/scan',
+    `${API_BASE_URL}/api/expiry/scan`,
     {
       method: 'POST',
       body: createOcrFormData(file)

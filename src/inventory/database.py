@@ -1,19 +1,29 @@
 
 import sqlite3
 from pathlib import Path
+from contextlib import contextmanager
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = PROJECT_ROOT / "database" / "stockwise.db"
 
 
+@contextmanager
 def get_connection():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 5000")
 
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def init_inventory_db():
@@ -69,6 +79,29 @@ def init_inventory_db():
             CREATE INDEX IF NOT EXISTS idx_transfers_status
             ON stock_transfers(status)
         """)
+
+        duplicate_recommendations = connection.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT product_id, donor_store_id, receiver_store_id,
+                       recommended_qty, COUNT(*) AS duplicates
+                FROM stock_transfers
+                WHERE status = 'Recommended'
+                GROUP BY 1, 2, 3, 4
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+        if duplicate_recommendations == 0:
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_unique_recommended
+                ON stock_transfers(
+                    product_id,
+                    donor_store_id,
+                    receiver_store_id,
+                    recommended_qty
+                )
+                WHERE status = 'Recommended'
+            """)
 
 
 # Initialize inventory tables without changing expiry tables

@@ -38,6 +38,19 @@ import {
   mergeOcrSuggestions,
   scanExpiryImage
 } from './expiryOcr';
+import {
+  getSupplierDelayProbabilityLabel,
+  getSupplierDelayRiskBand
+} from './supplierDelayUi';
+import {
+  createNextDayForecastRequest,
+  createNextDayForecastSeries
+} from './demandForecast';
+import { WHAT_IF_DEFAULTS } from './whatIf';
+
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL
+  || 'http://127.0.0.1:8000';
 
 // ============================================================================
 // HIGH-RESOLUTION SUPERMARKET PHOTOGRAPHY ASSETS (VERIFIED UNSPLASH URLS)
@@ -618,7 +631,7 @@ useEffect(() => {
       setInventoryError('');
 
       const response = await fetch(
-        'http://127.0.0.1:8000/api/transfers/inventory'
+        `${API_BASE_URL}/api/transfers/inventory`
       );
 
       if (!response.ok) {
@@ -684,7 +697,7 @@ useEffect(() => {
     try {
       setIsLoadingExpiry(true);
 
-      const response = await fetch('http://127.0.0.1:8000/api/expiry/');
+      const response = await fetch(`${API_BASE_URL}/api/expiry/`);
 
       if (!response.ok) {
         throw new Error('Failed to fetch expiry products');
@@ -724,7 +737,7 @@ useEffect(() => {
       setIsLoadingTransfers(true);
 
       const response = await fetch(
-        'http://127.0.0.1:8000/api/transfers/'
+        `${API_BASE_URL}/api/transfers/`
       );
 
       if (!response.ok) {
@@ -779,6 +792,8 @@ useEffect(() => {
   // --------------------------------------------------------------------------
   const [fcStore, setFcStore] = useState('');
   const [fcModelProductId, setFcModelProductId] = useState('');
+  const [fcDiscount, setFcDiscount] = useState('');
+  const [fcHolidayFlag, setFcHolidayFlag] = useState('');
   const [fcStatus, setFcStatus] = useState(null);
   const [fcError, setFcError] = useState('');
   const [demandPrediction, setDemandPrediction] = useState(null);
@@ -787,7 +802,7 @@ useEffect(() => {
   useEffect(() => {
     const fetchDemandStatus = async () => {
       try {
-        const response = await fetch('http://127.0.0.1:8000/api/demand/status');
+        const response = await fetch(`${API_BASE_URL}/api/demand/status`);
         if (!response.ok) throw new Error('Failed to load demand model status');
         const status = await response.json();
         setFcStatus(status);
@@ -806,25 +821,32 @@ useEffect(() => {
   }, []);
 
   const handleGenerateForecast = async () => {
-    if (!fcStore || !fcModelProductId) {
-      setFcError('Enter both a model store ID and model product ID.');
-      return;
-    }
-
     setFcLoading(true);
     setFcError('');
 
     try {
+      const requestData = createNextDayForecastRequest({
+        storeId: fcStore,
+        productId: fcModelProductId,
+        discount: fcDiscount,
+        holidayFlag: fcHolidayFlag
+      });
       const response = await fetch(
-        `http://127.0.0.1:8000/api/demand/predict?store_id=${encodeURIComponent(fcStore)}&product_id=${encodeURIComponent(fcModelProductId)}`
+        `${API_BASE_URL}/api/demand/forecast/next-day`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(requestData)
+        }
       );
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.detail || 'Demand prediction failed');
+        throw new Error(data.detail || 'Next-day demand forecast failed');
       }
 
+      createNextDayForecastSeries(data);
       setDemandPrediction(data);
-      showToast('Demand Forecast Updated', `Predicted demand: ${data.predicted_demand} units`);
+      showToast('Next-Day Forecast Updated', `Predicted demand: ${data.predicted_demand} units`);
     } catch (error) {
       setDemandPrediction(null);
       setFcError(error.message);
@@ -836,11 +858,7 @@ useEffect(() => {
   const forecastSeries = useMemo(() => {
     if (!demandPrediction) return [];
 
-    return [{
-      label: demandPrediction.historical_date,
-      predicted: demandPrediction.predicted_demand,
-      actual: demandPrediction.actual_demand
-    }];
+    return createNextDayForecastSeries(demandPrediction);
   }, [demandPrediction]);
 
   // --------------------------------------------------------------------------
@@ -1004,7 +1022,7 @@ const handleAddExpiryProduct = async (e) => {
 
   try {
     const response = await fetch(
-      'http://127.0.0.1:8000/api/expiry/',
+      `${API_BASE_URL}/api/expiry/`,
       {
         method: 'POST',
         headers: {
@@ -1024,7 +1042,7 @@ const handleAddExpiryProduct = async (e) => {
 
     // Reload products from the database
     const listResponse = await fetch(
-      'http://127.0.0.1:8000/api/expiry/'
+      `${API_BASE_URL}/api/expiry/`
     );
 
     if (!listResponse.ok) {
@@ -1092,7 +1110,7 @@ const handleDeleteExpiryProduct = async (id) => {
 
   try {
     const response = await fetch(
-      `http://127.0.0.1:8000/api/expiry/${id}`,
+      `${API_BASE_URL}/api/expiry/${id}`,
       {
         method: 'DELETE'
       }
@@ -1144,14 +1162,11 @@ const handleDeleteExpiryProduct = async (id) => {
 
 
   const [delayResult, setDelayResult] = useState({
-    probability: 64,
-    riskLevel: 'High',
-    estDelayHours: 5.5,
-    factors: [
-      { label: 'Carrier Capacity Strain', score: 74 },
-      { label: 'Long-Haul Cold Transit Distance', score: 68 },
-      { label: 'Historical On-Time Variance', score: 52 }
-    ]
+    probability: null,
+    classification: null,
+    backendThreshold: null,
+    riskLevel: 'Not predicted',
+    factors: []
   });
 
   const handleSupplierChange = (newSupId) => {
@@ -1224,7 +1239,7 @@ const handlePredictDelay = async () => {
 
     // Call FastAPI prediction endpoint
     const response = await fetch(
-      'http://127.0.0.1:8000/api/supplier-delay/predict',
+      `${API_BASE_URL}/api/supplier-delay/predict`,
       {
         method: 'POST',
         headers: {
@@ -1242,23 +1257,30 @@ const handlePredictDelay = async () => {
       );
     }
 
-    // Use the actual model probability
+    // Preserve the model response's probability and binary classification.
     const probability = result.delay_probability;
+    const classification = result.status;
+    const backendThreshold = result.threshold;
 
-    const riskLevel =
-      probability >= 60
-        ? 'High'
-        : probability >= 32
-          ? 'Moderate'
-          : 'Low';
+    if (
+      typeof probability !== 'number' ||
+      !Number.isFinite(probability) ||
+      probability < 0 ||
+      probability > 100 ||
+      !['Delayed', 'On Time'].includes(classification) ||
+      typeof backendThreshold !== 'number' ||
+      !Number.isFinite(backendThreshold) ||
+      backendThreshold < 0 ||
+      backendThreshold > 1
+    ) {
+      throw new Error('Supplier delay response was incomplete or invalid.');
+    }
 
     setDelayResult({
       probability,
-      riskLevel,
-
-      // The current model predicts delay probability,
-      // not the number of delay hours.
-      estDelayHours: 'Not estimated',
+      classification,
+      backendThreshold,
+      riskLevel: getSupplierDelayRiskBand(probability),
 
       // These are input conditions, not model-generated
       // feature importance or risk-driver scores.
@@ -1301,6 +1323,8 @@ const handlePredictDelay = async () => {
   // --------------------------------------------------------------------------
   const [donorStoreId, setDonorStoreId] = useState('ST-01');
   const [receiverStoreId, setReceiverStoreId] = useState('ST-02');
+  const [transferProductId, setTransferProductId] = useState('PRD-105');
+  const [transferQuantity, setTransferQuantity] = useState('55');
   const [transfers, setTransfers] = useState([]);
   const [isLoadingTransfers, setIsLoadingTransfers] = useState(false);
 
@@ -1308,7 +1332,7 @@ const handlePredictDelay = async () => {
 const handleApproveTransfer = async (id) => {
   try {
     const response = await fetch(
-      `http://127.0.0.1:8000/api/transfers/${id}/approve`,
+      `${API_BASE_URL}/api/transfers/${id}/approve`,
       {
         method: 'POST'
       }
@@ -1322,7 +1346,7 @@ const handleApproveTransfer = async (id) => {
 
     // Refresh transfer records from the database
     const refreshResponse = await fetch(
-      'http://127.0.0.1:8000/api/transfers/'
+      `${API_BASE_URL}/api/transfers/`
     );
 
     if (!refreshResponse.ok) {
@@ -1369,22 +1393,28 @@ const handleCreateCustomTransfer = async () => {
     return;
   }
 
+  const quantity = Number(transferQuantity);
+  if (!Number.isInteger(quantity) || quantity <= 0) {
+    showToast('Invalid Quantity', 'Transfer quantity must be a positive whole number.');
+    return;
+  }
+
   try {
     const donorObj = STORES.find((s) => s.id === donorStoreId);
     const receiverObj = STORES.find((s) => s.id === receiverStoreId);
 
     const response = await fetch(
-      'http://127.0.0.1:8000/api/transfers/',
+      `${API_BASE_URL}/api/transfers/`,
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          product_id: 'PRD-105',
+          product_id: transferProductId,
           donor_store_id: donorStoreId,
           receiver_store_id: receiverStoreId,
-          recommended_qty: 55,
+          recommended_qty: Number(transferQuantity),
           distance_km: 14.2
         })
       }
@@ -1398,7 +1428,7 @@ const handleCreateCustomTransfer = async () => {
 
     // Fetch the newly saved transfer records
     const refreshResponse = await fetch(
-      'http://127.0.0.1:8000/api/transfers/'
+      `${API_BASE_URL}/api/transfers/`
     );
 
     if (!refreshResponse.ok) {
@@ -1438,76 +1468,113 @@ const handleCreateCustomTransfer = async () => {
   // --------------------------------------------------------------------------
   // FEATURE 5 STATE: WHAT-IF ANALYSIS
   // --------------------------------------------------------------------------
-  const [baselineDailyDemandInput, setBaselineDailyDemandInput] = useState('1395');
-  const [demandDeltaPct, setDemandDeltaPct] = useState(20);
-  const [targetCoverageDays, setTargetCoverageDays] = useState(12);
-  const [leadTimeBufferDays, setLeadTimeBufferDays] = useState(3);
+  const [baselineDailyDemandInput, setBaselineDailyDemandInput] = useState(WHAT_IF_DEFAULTS.baselineDailyDemandInput);
+  const [demandDeltaPct, setDemandDeltaPct] = useState(WHAT_IF_DEFAULTS.demandDeltaPct);
+  const [targetCoverageDays, setTargetCoverageDays] = useState(WHAT_IF_DEFAULTS.targetCoverageDays);
+  const [leadTimeBufferDays, setLeadTimeBufferDays] = useState(WHAT_IF_DEFAULTS.leadTimeBufferDays);
+  const [whatIfApiMetrics, setWhatIfApiMetrics] = useState(null);
+  const [whatIfApiError, setWhatIfApiError] = useState('');
+  const [isCalculatingWhatIf, setIsCalculatingWhatIf] = useState(false);
+
+  const handleResetWhatIf = () => {
+    setBaselineDailyDemandInput(WHAT_IF_DEFAULTS.baselineDailyDemandInput);
+    setDemandDeltaPct(WHAT_IF_DEFAULTS.demandDeltaPct);
+    setTargetCoverageDays(WHAT_IF_DEFAULTS.targetCoverageDays);
+    setLeadTimeBufferDays(WHAT_IF_DEFAULTS.leadTimeBufferDays);
+  };
 
   const baselineInput = baselineDailyDemandInput.trim();
   const baselineDailyDemand = baselineInput === '' ? NaN : Number(baselineInput);
   const isBaselineDailyDemandValid = Number.isFinite(baselineDailyDemand)
     && baselineDailyDemand >= 0;
 
-  const whatIfMetrics = useMemo(() => {
-    if (isLoadingInventory || inventoryError || !isBaselineDailyDemandValid) return null;
+  useEffect(() => {
+    if (
+      isLoadingInventory
+      || inventoryError
+      || !isBaselineDailyDemandValid
+      || demandDeltaPct < -100
+      || targetCoverageDays <= 0
+      || leadTimeBufferDays < 0
+    ) {
+      setWhatIfApiMetrics(null);
+      return;
+    }
 
-    const currentOnHand = inventoryRecords.reduce(
-      (total, item) => total + item.quantity,
-      0
-    );
-    const scenarioDailyDemand = baselineDailyDemand * (1 + demandDeltaPct / 100);
-    const requiredStock = Math.ceil(
-      scenarioDailyDemand * (targetCoverageDays + leadTimeBufferDays)
-    );
-    const shortageUnits = Math.max(requiredStock - currentOnHand, 0);
-    const surplusUnits = Math.max(currentOnHand - requiredStock, 0);
-    const revenueImpact = Math.round((scenarioDailyDemand - baselineDailyDemand) * 7 * 6.85);
-    const wasteRiskPct = Math.max(
-      2.1,
-      Math.min(34.5, Number(((surplusUnits / Math.max(currentOnHand, 1)) * 28 + (demandDeltaPct < 0 ? Math.abs(demandDeltaPct) * 0.25 : 0)).toFixed(1)))
-    );
+    const calculateWhatIf = async () => {
+      setIsCalculatingWhatIf(true);
+      setWhatIfApiError('');
+
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/what-if/calculate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            baseline_daily_demand: baselineDailyDemand,
+            demand_change_percent: demandDeltaPct,
+            target_coverage_days: targetCoverageDays,
+            lead_time_buffer_days: leadTimeBufferDays
+          })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.detail || 'What-if calculation failed.');
+        }
+        setWhatIfApiMetrics(data);
+      } catch (error) {
+        setWhatIfApiMetrics(null);
+        setWhatIfApiError(
+          error instanceof Error
+            ? error.message
+            : 'What-if calculation failed.'
+        );
+      } finally {
+        setIsCalculatingWhatIf(false);
+      }
+    };
+
+    calculateWhatIf();
+  }, [
+    baselineDailyDemand,
+    demandDeltaPct,
+    inventoryError,
+    isLoadingInventory,
+    isBaselineDailyDemandValid,
+    leadTimeBufferDays,
+    targetCoverageDays
+  ]);
+
+  const whatIfMetrics = useMemo(() => {
+    if (!whatIfApiMetrics) return null;
 
     const categoryLabels = {
   'In-Store Bakery': 'Artisan Bakery',
   'Seafood Counter': 'Fresh Seafood'
 };
 
-const categoryTotals = inventoryRecords.reduce((totals, item) => {
-  const category = item.category || 'Other';
-
-  totals[category] =
-    (totals[category] || 0) + item.quantity;
-
-  return totals;
-}, {});
-
-const categoryInventory = Object.entries(categoryTotals).map(
-  ([category, currentOnHand]) => ({
-    category: categoryLabels[category] || category,
-    currentOnHand
+const categoryInventory = whatIfApiMetrics.category_inventory.map(
+  (item) => ({
+    category: categoryLabels[item.category] || item.category,
+    currentOnHand: item.current_on_hand
   })
 );
 
     return {
       baselineDailyDemand,
-      scenarioDailyDemand,
-      currentOnHand,
-      requiredStock,
-      shortageUnits,
-      surplusUnits,
-      revenueImpact,
-      wasteRiskPct,
+      scenarioDailyDemand: whatIfApiMetrics.scenario_daily_demand,
+      currentOnHand: whatIfApiMetrics.current_on_hand,
+      requiredStock: whatIfApiMetrics.required_stock,
+      shortageUnits: whatIfApiMetrics.shortage_units,
+      surplusUnits: whatIfApiMetrics.surplus_units,
+      revenueImpact: whatIfApiMetrics.revenue_impact,
+      wasteRiskPct: whatIfApiMetrics.waste_risk_pct,
       categoryInventory
     };
  }, [
    baselineDailyDemand,
-   demandDeltaPct,
-   inventoryRecords,
-   inventoryError,
-   isBaselineDailyDemandValid,
-   isLoadingInventory,
-   leadTimeBufferDays,
-   targetCoverageDays
+   whatIfApiMetrics
  ]);
 
   // --------------------------------------------------------------------------
@@ -2127,7 +2194,7 @@ const categoryInventory = Object.entries(categoryTotals).map(
                       SKU Demand Forecasting
                     </h1>
                     <p className="text-sm text-slate-300 mt-1">
-                      Enter model identifiers to compare the latest historical demand with the real FastAPI prediction.
+                      Forecast the next calendar day after observed sales. This is a future prediction, not a reconstruction of historical demand.
                     </p>
                   </div>
                   <button
@@ -2177,6 +2244,41 @@ const categoryInventory = Object.entries(categoryTotals).map(
                   </div>
 
                   <div>
+                    <label htmlFor="planned-discount" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Planned Discount (model scale)
+                    </label>
+                    <input
+                      id="planned-discount"
+                      type="number"
+                      min="0"
+                      step="0.001"
+                      required
+                      value={fcDiscount}
+                      onChange={(e) => setFcDiscount(e.target.value)}
+                      placeholder="Enter planned discount"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
+                    />
+                    <p className="mt-1 text-xs text-slate-400">Use the same numeric scale as historical discount data.</p>
+                  </div>
+
+                  <div>
+                    <label htmlFor="planned-holiday" className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Planned Holiday
+                    </label>
+                    <select
+                      id="planned-holiday"
+                      required
+                      value={fcHolidayFlag}
+                      onChange={(e) => setFcHolidayFlag(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
+                    >
+                      <option value="">Select planned status</option>
+                      <option value="0">No holiday</option>
+                      <option value="1">Holiday</option>
+                    </select>
+                  </div>
+
+                  <div>
                     <label className="block text-xs font-semibold text-slate-300 mb-1.5">Model Status</label>
                     <div className="px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-slate-200">
                       {fcStatus ? `${fcStatus.status} · ${fcStatus.total_stores} stores · ${fcStatus.total_products} products` : 'Checking backend...'}
@@ -2194,8 +2296,8 @@ const categoryInventory = Object.entries(categoryTotals).map(
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {(() => {
                   return [
-                    { label: 'Predicted Demand', val: demandPrediction ? `${demandPrediction.predicted_demand} units` : 'No result', sub: demandPrediction ? `Store ${demandPrediction.store_id} · Product ${demandPrediction.product_id}` : 'Generate a prediction' },
-                    { label: 'Historical Demand', val: demandPrediction ? `${demandPrediction.actual_demand} units` : 'No result', sub: demandPrediction ? demandPrediction.historical_date : 'Awaiting API response' },
+                    { label: 'Next-Day Forecast', val: demandPrediction ? `${demandPrediction.predicted_demand} units` : 'No result', sub: demandPrediction ? `Forecast date: ${demandPrediction.forecast_date}` : 'Enter assumptions and generate a forecast' },
+                    { label: 'Latest Observed Demand', val: demandPrediction ? `${demandPrediction.latest_actual_demand} units` : 'No result', sub: demandPrediction ? `Historical data cutoff: ${demandPrediction.historical_data_cutoff}` : 'No future sales are used' },
                     { label: 'Available Stores', val: fcStatus ? fcStatus.total_stores : '—', sub: fcStatus ? 'From forecasting dataset' : 'Checking backend' },
                     { label: 'Available Products', val: fcStatus ? fcStatus.total_products : '—', sub: fcStatus ? 'From forecasting dataset' : 'Checking backend' }
                   ].map((card, i) => (
@@ -2208,21 +2310,27 @@ const categoryInventory = Object.entries(categoryTotals).map(
                 })()}
               </div>
 
-              {/* Interactive Actual vs Predicted Chart */}
+              {/* Interactive next-day forecast chart */}
               <div className="rounded-3xl bg-[#081326]/74 backdrop-blur-xl border border-white/15 p-6 shadow-xl">
                 <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                   <div>
-                    <h2 className="text-lg font-bold text-white">Historical vs. Predicted Demand</h2>
+                    <h2 className="text-lg font-bold text-white">Next-Day Demand Forecast</h2>
                     <p className="text-xs text-slate-300">
-                      Latest result returned by the demand forecasting model
+                      {demandPrediction
+                        ? `Forecast for ${demandPrediction.forecast_date} using observed sales through ${demandPrediction.historical_data_cutoff}.`
+                        : 'Forecast uses historical observations only; future sales are never supplied as inputs.'}
                     </p>
+                    {demandPrediction && (
+                      <p className="mt-1 text-xs text-slate-400">
+                        Planned discount: {demandPrediction.forecast_assumptions.discount}
+                        {' · '}
+                        Planned holiday: {demandPrediction.forecast_assumptions.holiday_flag ? 'Yes' : 'No'}
+                      </p>
+                    )}
                   </div>
                   <div className="flex items-center gap-4 text-xs">
                     <span className="flex items-center gap-1.5 text-emerald-300">
-                      <span className="w-3 h-3 rounded-sm bg-emerald-400/30 border border-emerald-400" /> Predicted
-                    </span>
-                    <span className="flex items-center gap-1.5 text-sky-300">
-                      <span className="w-3 h-0.5 bg-sky-400" /> Historical Actual
+                      <span className="w-3 h-3 rounded-sm bg-emerald-400/30 border border-emerald-400" /> Forecast
                     </span>
                   </div>
                 </div>
@@ -2236,8 +2344,8 @@ const categoryInventory = Object.entries(categoryTotals).map(
                   <thead>
                     <tr className="border-b border-white/15 text-xs uppercase text-slate-300">
                       <th className="py-3 px-4">Interval</th>
-                      <th className="py-3 px-4">Actual Sales</th>
-                      <th className="py-3 px-4">AI Predicted</th>
+                      <th className="py-3 px-4">Observed Sales</th>
+                      <th className="py-3 px-4">Forecast</th>
                       <th className="py-3 px-4">Model</th>
                       <th className="py-3 px-4">Store / Product IDs</th>
                     </tr>
@@ -2572,7 +2680,7 @@ const categoryInventory = Object.entries(categoryTotals).map(
                     Experimental Predictive Logistics Model (Beta v0.9)
                   </h3>
                   <p className="text-xs text-amber-100/90 mt-0.5 leading-relaxed">
-                    Delay probability estimates are generated using simulated historical carrier telemetry and synthetic weather/capacity weights. Always confirm critical cold-chain deliveries directly with dispatchers.
+                    Trained on synthetic supplier data; experimental decision support only, not validated for commercial decisions. Confirm critical deliveries with dispatchers.
                   </p>
                 </div>
               </div>
@@ -2722,7 +2830,9 @@ const categoryInventory = Object.entries(categoryTotals).map(
                           r="48"
                           fill="none"
                           stroke={
-                            delayResult.riskLevel === 'High'
+                            delayResult.riskLevel === 'Not predicted'
+                              ? '#64748b'
+                              : delayResult.riskLevel === 'High'
                               ? '#fb7185'
                               : delayResult.riskLevel === 'Moderate'
                               ? '#fbbf24'
@@ -2730,16 +2840,20 @@ const categoryInventory = Object.entries(categoryTotals).map(
                           }
                           strokeWidth="12"
                           strokeDasharray="301.6"
-                          strokeDashoffset={301.6 - (301.6 * delayResult.probability) / 100}
+                          strokeDashoffset={301.6 - (301.6 * (delayResult.probability ?? 0)) / 100}
                           strokeLinecap="round"
                           className="transition-all duration-500"
                         />
                       </svg>
                       <div className="absolute inset-0 flex flex-col items-center justify-center">
-                        <span className="text-4xl font-extrabold text-white">{delayResult.probability}%</span>
+                        <span className="text-4xl font-extrabold text-white">
+                          {getSupplierDelayProbabilityLabel(delayResult.probability)}
+                        </span>
                         <span
                           className={`text-xs font-bold uppercase mt-1 px-2.5 py-0.5 rounded-full ${
-                            delayResult.riskLevel === 'High'
+                            delayResult.riskLevel === 'Not predicted'
+                              ? 'bg-slate-500/25 text-slate-300'
+                              : delayResult.riskLevel === 'High'
                               ? 'bg-rose-500/25 text-rose-300'
                               : delayResult.riskLevel === 'Moderate'
                               ? 'bg-amber-500/25 text-amber-300'
@@ -2752,16 +2866,27 @@ const categoryInventory = Object.entries(categoryTotals).map(
                     </div>
 
                     <div className="mt-3 text-center">
-                       <span className="text-sm font-bold text-white">
-                          Delay Probability: {delayResult.probability}%
-                        </span>
+                      <span className="text-sm font-bold text-white">
+                        Delay Probability: {getSupplierDelayProbabilityLabel(delayResult.probability)}
+                      </span>
+                      <p className="mt-1 text-xs text-slate-300">
+                        Backend classification: {delayResult.classification ?? 'Awaiting prediction'}
+                        {delayResult.backendThreshold !== null &&
+                          ` (binary threshold: ${delayResult.backendThreshold * 100}%)`}
+                      </p>
+                      <p className="mt-1 max-w-sm text-xs text-slate-400">
+                        Frontend-only risk bands: Low under 32%, Moderate 32% to under 60%, High 60% or more. These bands do not determine the backend classification.
+                      </p>
                     </div>
                   </div>
 
-                  {/* Risk Factor Breakdown */}
+                  {/* Input-only factors; not model explanations */}
                   <div className="space-y-3 bg-slate-950/60 rounded-2xl p-4 border border-white/10">
                     <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                      Input Conditions
+                      Input Risk Factors
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      User-provided inputs only; not model feature importance or explanations.
                     </div>
                     {delayResult.factors.map((f) => (
                       <div key={f.label}>
@@ -2855,6 +2980,38 @@ const categoryInventory = Object.entries(categoryTotals).map(
                         </option>
                       ))}
                     </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        Product
+                      </label>
+                      <select
+                        value={transferProductId}
+                        onChange={(e) => setTransferProductId(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
+                      >
+                        {PRODUCTS.map((product) => (
+                          <option key={product.id} value={product.id}>
+                            {product.id} - {product.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        Quantity
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={transferQuantity}
+                        onChange={(e) => setTransferQuantity(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950/75 border border-white/15 text-sm text-white focus:border-emerald-400 focus:outline-none"
+                      />
+                    </div>
                   </div>
 
                   <button
@@ -3020,15 +3177,10 @@ const categoryInventory = Object.entries(categoryTotals).map(
                       Supply Disruption
                     </button>
                     <button
-                      onClick={() => {
-                        setBaselineDailyDemandInput('1395');
-                        setDemandDeltaPct(20);
-                        setTargetCoverageDays(12);
-                        setLeadTimeBufferDays(3);
-                      }}
+                      onClick={handleResetWhatIf}
                       className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 border border-white/15 text-xs font-semibold cursor-pointer"
                     >
-                      Reset Baseline
+                      Reset
                     </button>
                   </div>
                 </div>
